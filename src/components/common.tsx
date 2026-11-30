@@ -82,11 +82,12 @@ const NO_SUB = () => () => {};
 /** Pass `saver` so only this badge re-renders when the status changes (keeps the canvas undisturbed while writing). */
 export function SaveBadge({ saver, state: stateProp, readOnly }: { saver?: Saver; state?: SaveState; readOnly?: boolean }) {
   const state = useSyncExternalStore(saver ? saver.subscribe : NO_SUB, () => (saver ? saver.getState() : stateProp ?? 'idle'));
-  // Fixed width, no spinner animation and no pointer events: the badge never changes size, never repaints on its own and can't
-  // be hit by a stray palm or pen while writing, so a status change can't shift or disturb anything around it.
+  // Like Notability and Freenotes: saving is silent. Nothing is shown while writing or after a save. Only two things surface:
+  // "View only" for read-only boards, and a warning if saving is actually failing, so work is never lost without the user knowing.
+  if (!readOnly && state !== 'error') return null;
   return (
-    <span className={cn('pointer-events-none inline-flex h-6 min-w-[112px] select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-xs [contain:layout_paint]', state === 'error' ? 'bg-red-50 text-red-600 dark:bg-red-500/10' : 'bg-muted text-muted-foreground')} role="status" aria-live="off">
-      {readOnly ? 'View only' : state === 'saving' ? <>Saving…</> : state === 'error' ? <><CloudOff className="size-3" /> Offline — retrying</> : <><Check className="size-3" /> Saved</>}
+    <span className={cn('pointer-events-none inline-flex h-6 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-xs [contain:layout_paint]', state === 'error' && !readOnly ? 'bg-red-50 text-red-600 dark:bg-red-500/10' : 'bg-muted text-muted-foreground')} role="status" aria-live="off">
+      {readOnly ? 'View only' : <><CloudOff className="size-3" /> Offline — retrying</>}
     </span>
   );
 }

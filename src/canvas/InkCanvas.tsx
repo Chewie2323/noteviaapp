@@ -274,6 +274,16 @@ export function InkCanvas(p: Props) {
     startAction(e);
   };
 
+  const startTyping = (e: Konva.KonvaEventObject<any>) => {
+    if (readOnly || !['select', 'hand'].includes(tools.tool)) return;
+    if (e.target.findAncestor?.('.obj', true) || e.target.getParent()?.className === 'Transformer') return;   // double-click on an object edits it instead
+    cancelDrawing(); setBand(null);
+    const pt = pos();
+    const id = nanoid(8);
+    p.onCommit([...objects, { id, type: 'text', x: pt.x, y: pt.y - tools.fontSize / 2, text: '', fontSize: tools.fontSize, color: tools.textColor, width: 380 }]);
+    setTimeout(() => setEditing({ id }), 20);
+  };
+
   const startAction = (e: Konva.KonvaEventObject<PointerEvent>) => {
     if (e.target.getParent()?.className === 'Transformer') return;   // grabbing a handle / selection box must never create something
     const ev = e.evt;
@@ -735,7 +745,9 @@ export function InkCanvas(p: Props) {
     <div ref={wrap} className="relative select-none" onContextMenu={(e) => e.preventDefault()} style={{ width: stageW, height: stageH, touchAction, cursor, WebkitUserSelect: 'none', WebkitTouchCallout: 'none' } as React.CSSProperties}>
       <Stage ref={stage as any} width={stageW} height={stageH} x={view.x} y={view.y} scaleX={view.scale} scaleY={view.scale}
         onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
-        onPointerLeave={(e) => { if (drawing.current?.kind !== 'pan') onUp(e); }}>
+        onPointerLeave={(e) => { if (drawing.current?.kind !== 'pan') onUp(e); }}
+        // Typing without switching tools: double-click / double-tap empty space with Select or Hand and a text box opens ready to type.
+        onDblClick={(e) => startTyping(e)} onDblTap={(e) => startTyping(e)}>
         <Layer listening={false}>
           {board && p.background.kind === 'board' ? (
             <Shape sceneFunc={(ctx) => {
