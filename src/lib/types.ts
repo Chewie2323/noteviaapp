@@ -7,7 +7,7 @@ export interface UserSettings {
   ai_consent?: boolean;          // permission to send content to the configured AI provider
   tap_undo?: boolean;            // two-finger tap = undo, three-finger tap = redo (default off — a resting palm or second finger could undo a stroke)
   pencil_only?: boolean;         // palm rejection: only stylus draws
-  email_notifications?: boolean; // email reminders (default off — a resting palm or second finger could undo a stroke)
+  email_notifications?: boolean; // email reminders (default on)
   default_view?: 'grid' | 'list';
 }
 export interface Profile {
