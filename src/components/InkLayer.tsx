@@ -79,7 +79,7 @@ export function InkOverlay({ ink, writing, children, className }: { ink: DocInk;
       {ink.ready && size.w > 0 && (
         <div className="absolute left-0 top-0 z-20" style={{ width: size.w, height: size.h, pointerEvents: writing ? 'auto' : 'none' }} data-ink-overlay>
           <InkCanvas width={size.w} height={size.h} zoom={1} objects={ink.objects} onCommit={(o) => ink.setObjects(o)} selected={ink.selected} onSelect={ink.setSelected}
-            tools={ink.tools} background={{ kind: 'none' }} readOnly={!writing} pencilOnly={!!app.user.settings?.pencil_only} onUndo={ink.undo} onRedo={ink.redo} tapUndo={app.user.settings?.tap_undo !== false} />
+            tools={ink.tools} background={{ kind: 'none' }} readOnly={!writing} pencilOnly={!!app.user.settings?.pencil_only} onUndo={ink.undo} onRedo={ink.redo} tapUndo={app.user.settings?.tap_undo === true} />
         </div>
       )}
     </div>
