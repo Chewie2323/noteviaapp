@@ -125,6 +125,8 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
   }, [thumbs, panel, present, !!pages, dims.w]);
 
   const persist = useCallback((pg: NotebookPage) => {
+    // keep a copy on this device the moment something is written, so a crash, reload or dropped connection never loses ink
+    saveDraft(pg.id, { objects: pg.objects, audio: pg.audio, template: pg.template, paper_size: pg.paper_size, orientation: pg.orientation });
     saver.schedule(pg.id, async () => {
       const patch = { objects: pg.objects, audio: pg.audio, template: pg.template, paper_size: pg.paper_size, orientation: pg.orientation };
       try {

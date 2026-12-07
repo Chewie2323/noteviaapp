@@ -26,6 +26,9 @@ export default defineConfig(({ mode }) => {
     build: single
       ? { outDir: 'dist-demo', assetsInlineLimit: 100_000_000, chunkSizeWarningLimit: 30000 }
       : { outDir: 'dist', chunkSizeWarningLimit: 3000 },
-    define: single ? { 'import.meta.env.VITE_HASH_ROUTER': '"true"', 'import.meta.env.VITE_FORCE_DEMO': '"true"' } : {},
+    define: {
+      __BUILD__: JSON.stringify((process.env.VERCEL_GIT_COMMIT_SHA || process.env.COMMIT_REF || 'dev').slice(0, 7)),
+      ...(single ? { 'import.meta.env.VITE_HASH_ROUTER': '"true"', 'import.meta.env.VITE_FORCE_DEMO': '"true"' } : {}),
+    },
   };
 });
