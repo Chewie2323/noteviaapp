@@ -1,6 +1,6 @@
-import { db, now, uid, supabase, STORAGE_LIMIT_BYTES } from './backend';
+import { db, now, uid, supabase, STORAGE_LIMIT_BYTES, MAX_UPLOAD_BYTES } from './backend';
 import type { Flashcard, FlashcardDeck, Classroom, ClassroomMember, DocumentRow, Folder, Notebook, NotebookPage, Orientation, PaperSize, Profile, TemplateId } from './types';
-import { PASTELS, guessMime, safeName } from './utils';
+import { PASTELS, formatBytes, guessMime, safeName } from './utils';
 import { quiz } from './localAI';
 
 export async function createNotebook(user: Profile, o: Partial<Notebook> & { title?: string } = {}) {
@@ -36,8 +36,8 @@ export async function storageUsed(ownerId: string) {
 }
 
 export async function uploadDocuments(user: Profile, files: File[], folderId: string | null, workspaceId: string | null, onProgress?: (d: number, t: number) => void) {
-  const MAX = 100 * 1024 * 1024;
-  for (const f of files) if (f.size > MAX) throw new Error(`“${f.name}” is larger than 100 MB.`);
+  const MAX = MAX_UPLOAD_BYTES;
+  for (const f of files) if (f.size > MAX) throw new Error(`“${f.name}” is larger than ${formatBytes(MAX)}.`);
   const used = await storageUsed(user.id);
   if (used + files.reduce((s, f) => s + f.size, 0) > STORAGE_LIMIT_BYTES) throw new Error('Storage limit reached — empty the recycle bin or remove large files.');
   const out: DocumentRow[] = [];

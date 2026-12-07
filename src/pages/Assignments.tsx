@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { useApp, ask } from '@/lib/app';
 import { useRow, useTable } from '@/lib/hooks';
-import { db, now, uid } from '@/lib/backend';
+import { db, now, uid, MAX_UPLOAD_BYTES } from '@/lib/backend';
 import type { Assignment, Attachment, CanvasObject, Classroom, ClassroomMember, DocumentRow, Feedback, Notebook, Submission } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { Input, Label, NativeSelect } from '@/components/ui/input';
@@ -22,7 +22,7 @@ import { Toolbar } from '@/canvas/Toolbar';
 import { selectionOps, useHistory } from '@/canvas/useInk';
 import { openPdf, renderPdfPage, PDFDoc } from '@/lib/pdf';
 import { createNotebook } from '@/lib/actions';
-import { cn, fileKind, fmtDateTime, safeName, saveBlob, timeAgo, toLocalInput } from '@/lib/utils';
+import { cn, fileKind, formatBytes, fmtDateTime, safeName, saveBlob, timeAgo, toLocalInput } from '@/lib/utils';
 
 export type DisplayStatus = 'assigned' | 'in_progress' | 'submitted' | 'under_review' | 'returned' | 'completed' | 'overdue';
 export const STATUS_LABEL: Record<DisplayStatus, string> = { assigned: 'Not started', in_progress: 'In progress', submitted: 'Submitted', under_review: 'Under review', returned: 'Returned', completed: 'Completed', overdue: 'Overdue' };
@@ -230,7 +230,7 @@ function StudentSubmission({ a, existing }: { a: Assignment; existing?: Submissi
   const locked = !!existing && ['submitted', 'under_review', 'completed'].includes(existing.status);
   const addFiles = async (list: File[]) => {
     setBusy(true);
-    try { for (const f of list) { if (f.size > 100 * 1024 * 1024) throw new Error(`${f.name} is over 100 MB`); const path = `${app.user.id}/${a.id}/${uid()}-${safeName(f.name)}`; await db.upload('submissions', path, f); setFiles((x) => [...x, { path, name: f.name, mime: f.type || 'application/octet-stream', size: f.size }]); } }
+    try { for (const f of list) { if (f.size > MAX_UPLOAD_BYTES) throw new Error(`${f.name} is over ${formatBytes(MAX_UPLOAD_BYTES)}`); const path = `${app.user.id}/${a.id}/${uid()}-${safeName(f.name)}`; await db.upload('submissions', path, f); setFiles((x) => [...x, { path, name: f.name, mime: f.type || 'application/octet-stream', size: f.size }]); } }
     catch (e: any) { app.toast(e.message, 'err'); } finally { setBusy(false); }
   };
   const save = async (submit: boolean) => {
