@@ -383,6 +383,7 @@ export function InkCanvas(p: Props) {
     d.node.getLayer()?.batchDraw();
   };
   const penMoveRef = useRef(penMove);
+  const onUpRef = useRef<(e?: Konva.KonvaEventObject<PointerEvent>) => void>(() => {});
   penMoveRef.current = penMove;
   useEffect(() => {
     const el = wrap.current;
@@ -394,7 +395,21 @@ export function InkCanvas(p: Props) {
       penMoveRef.current(ev);
     };
     el.addEventListener('pointermove', h, true);
-    return () => el.removeEventListener('pointermove', h, true);
+    // Finish a pen stroke from native events too. Konva only forwards a cancelled pointer (iPad Safari cancels the Pencil's
+    // pointer when the system takes over a touch) when it finds a shape under it, so on bare paper the stroke was never saved:
+    // it stayed on screen as a preview, then vanished when the next stroke began (and Undo stayed greyed out).
+    const end = (ev: PointerEvent) => {
+      const d = drawing.current;
+      if (!d || d.kind !== 'pen' || ev.pointerId !== d.pointerId) return;
+      onUpRef.current({ evt: ev } as any);
+    };
+    window.addEventListener('pointerup', end, true);
+    window.addEventListener('pointercancel', end, true);
+    return () => {
+      el.removeEventListener('pointermove', h, true);
+      window.removeEventListener('pointerup', end, true);
+      window.removeEventListener('pointercancel', end, true);
+    };
   }, []);
 
 
@@ -559,6 +574,7 @@ export function InkCanvas(p: Props) {
       if (Math.abs(g.w) > 4 || Math.abs(g.h) > 4) { const id = nanoid(8); p.onCommit([...objects, { ...g, id }]); }
     }
   };
+  onUpRef.current = onUp;
 
   const commitNodes = (extra?: string) => {
     const l = layer.current!;
