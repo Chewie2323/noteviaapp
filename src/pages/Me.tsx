@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChevronRight, ShieldCheck, Settings } from 'lucide-react';
 import { useApp } from '@/lib/app';
-import { auth, db } from '@/lib/backend';
+import { auth, db, STORAGE_LIMIT_BYTES } from '@/lib/backend';
 import { storageUsed } from '@/lib/actions';
 import { formatBytes, initials } from '@/lib/utils';
 import { Switch } from '@/components/ui/misc';
 
-const QUOTA = 1024 ** 3; // 1 GB free tier shown in the design
+const QUOTA = STORAGE_LIMIT_BYTES;
 
 /** Tutor design: "Me" — profile card, storage, quick toggles, privacy, sign out. */
 export default function Me() {
@@ -28,7 +28,7 @@ export default function Me() {
       </div>
 
       <div className="mt-4 rounded-3xl bg-card p-5 ring-1 ring-border">
-        <div className="flex items-baseline justify-between text-sm"><span className="font-semibold">Storage</span><span className="text-muted-foreground">{formatBytes(used)} of 1 GB</span></div>
+        <div className="flex items-baseline justify-between text-sm"><span className="font-semibold">Storage</span><span className="text-muted-foreground">{formatBytes(used)} of {formatBytes(QUOTA)} · {Math.min(100, Math.round((used / QUOTA) * 100))}%</span></div>
         <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-[#7C6FD1]" style={{ width: `${Math.min(100, (used / QUOTA) * 100)}%` }} /></div>
       </div>
 

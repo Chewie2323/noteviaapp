@@ -18,6 +18,8 @@ const FORCE_DEMO = import.meta.env.VITE_FORCE_DEMO === 'true';
 
 export const MODE: 'supabase' | 'demo' = !FORCE_DEMO && URL_ && KEY ? 'supabase' : 'demo';
 export const supabase: SupabaseClient | null = MODE === 'supabase' ? createClient(URL_!, KEY!, { auth: { persistSession: true, detectSessionInUrl: true } }) : null;
+/** Largest single file a user may upload (bucket limits in Supabase must be at least this). */
+export const MAX_UPLOAD_BYTES = Number(import.meta.env.VITE_MAX_UPLOAD_MB || 500) * 1024 * 1024;
 export const STORAGE_LIMIT_BYTES = Number(import.meta.env.VITE_STORAGE_LIMIT_MB || 10240) * 1024 * 1024;
 /**
  * Account sync with an on-device copy (iOS / Android app): everything you save is written to the app's private storage first

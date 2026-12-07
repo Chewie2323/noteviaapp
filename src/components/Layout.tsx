@@ -5,7 +5,8 @@ import {
   Search, Bell, PenTool, Layers, HelpCircle, Moon, Sun, ChevronsLeft, ChevronsRight, Menu, LogOut, UserRound, ShieldCheck, X, Plus, PenLine, Keyboard, BookOpen, Mail,
 } from 'lucide-react';
 import { useApp } from '@/lib/app';
-import { auth, db, MODE } from '@/lib/backend';
+import { auth, db, MODE, STORAGE_LIMIT_BYTES } from '@/lib/backend';
+import { formatBytes } from '@/lib/utils';
 import { useTable, useLocalState, useMediaQuery } from '@/lib/hooks';
 import type { DocumentRow, Notebook, Notification, ResourceLink, Classroom, Profile } from '@/lib/types';
 import { Avatar, FileBadge, Lockup, Mark } from './common';
@@ -74,6 +75,7 @@ export function Layout() {
         )}
       </nav>
       <div className="border-t border-border p-3">
+        <StorageMeter mini={mini} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button className={cn('flex w-full items-center gap-2.5 rounded-xl p-2 text-left hover:bg-muted', mini && 'justify-center')} aria-label="Account menu">
@@ -284,5 +286,24 @@ export function HelpCentre({ open, onOpenChange }: { open: boolean; onOpenChange
         </DialogBody>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Per-user storage usage (% of quota), shown above the account button in the sidebar. */
+function StorageMeter({ mini }: { mini: boolean }) {
+  const app = useApp();
+  const { rows } = useTable<DocumentRow>('documents', { owner_id: app.user.id });
+  const used = rows.reduce((t, d) => t + (d.size || 0), 0);
+  const pct = Math.min(100, (used / STORAGE_LIMIT_BYTES) * 100);
+  const label = pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`;
+  const tone = pct >= 90 ? 'bg-red-500' : pct >= 75 ? 'bg-amber-500' : 'bg-[#7C6FD1]';
+  const title = `${formatBytes(used)} of ${formatBytes(STORAGE_LIMIT_BYTES)} used`;
+  if (mini) return <div className="mb-2 px-1" title={title}><div className="text-center text-[10px] font-medium text-muted-foreground">{label}</div><div className="mt-1 h-1 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full', tone)} style={{ width: `${pct}%` }} /></div></div>;
+  return (
+    <Link to="/app/me" title={title} className="mb-2 block rounded-xl px-2 py-1.5 hover:bg-muted" aria-label={`Storage ${label} used. ${title}`}>
+      <div className="flex items-baseline justify-between text-[11px]"><span className="font-medium text-foreground/70">Storage</span><span className="text-muted-foreground">{label} used</span></div>
+      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}><div className={cn('h-full rounded-full transition-[width]', tone)} style={{ width: `${pct}%` }} /></div>
+      <div className="mt-1 text-[10px] text-muted-foreground">{formatBytes(used)} of {formatBytes(STORAGE_LIMIT_BYTES)}</div>
+    </Link>
   );
 }
