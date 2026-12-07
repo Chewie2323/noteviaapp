@@ -4,7 +4,7 @@ import type Konva from 'konva';
 import { nanoid } from 'nanoid';
 import type { CanvasObject, ConnectorObj, PenKind, ShapeKind, StrokeObj, TableObj, TemplateId } from '@/lib/types';
 import { drawBoardBackground, drawTemplate, FONT } from './paper';
-import { paintStroke, PEN_DEFAULTS, strokeOutline, svgPath, strokePath, createPressureFilter } from './strokes';
+import { paintStroke, PEN_DEFAULTS, strokeOutline, svgPath, strokePath, createPressureFilter, straightenHighlight } from './strokes';
 import { connectorEnds, objBox, pointInPoly, shapePoints } from './geometry';
 import { loadImage } from './render';
 import { mathImage } from './math';
@@ -16,6 +16,7 @@ export interface ToolState {
   colors: Record<PenKind, string>; sizes: Record<PenKind, number>; opacity: number;
   shape: ShapeKind; shapeColor: string; shapeSize: number; fill: string | null; dash: boolean;
   eraserSize: number; fontSize: number; textColor: string; stickyColor: string; nodeColor: string;
+  straightenHighlight?: boolean;   // highlighter snaps to a straight line when the pen lifts (default on)
 }
 export const DEFAULT_TOOLS: ToolState = {
   tool: 'pen', pen: 'ballpoint',
@@ -236,6 +237,7 @@ export function InkCanvas(p: Props) {
     const ev = e.evt;
     if (p.seekMode) return;
     cancelAnimationFrame(inertia.current);
+    if (ev.pointerType === 'pen' && drawing.current?.kind === 'pen') finalizePen();   // never drop an unfinished stroke
     pointers.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType });
     if (ev.pointerType === 'pen') {
       penActive.current = true;
@@ -385,12 +387,26 @@ export function InkCanvas(p: Props) {
   const penMoveRef = useRef(penMove);
   const onUpRef = useRef<(e?: Konva.KonvaEventObject<PointerEvent>) => void>(() => {});
   penMoveRef.current = penMove;
+  /** Save the stroke being drawn (if any) even when the browser never told us the pen lifted. */
+  const finalizePen = () => {
+    const d = drawing.current;
+    if (!d || d.kind !== 'pen') return;
+    for (const [id, v] of Array.from(pointers.current)) if (v.type === 'pen') pointers.current.delete(id);
+    setTimeout(() => { penActive.current = false; }, 300);
+    onUpRef.current();
+  };
+  const finalizePenRef = useRef(finalizePen);
+  finalizePenRef.current = finalizePen;
   useEffect(() => {
     const el = wrap.current;
     if (!el) return;
+    let lastPenEvent = performance.now();
     const h = (ev: PointerEvent) => {
       const d = drawing.current;
       if (!d || d.kind !== 'pen' || ev.pointerId !== d.pointerId || gesture.current) return;
+      lastPenEvent = performance.now();
+      // a pen that is hovering (nothing pressed) has lifted, even if the "up" event never arrived
+      if (ev.pointerType === 'pen' && ev.buttons === 0) { finalizePenRef.current(); return; }
       ev.stopPropagation();   // capture phase on the wrapper: Konva never sees this move, so it skips its hit test
       penMoveRef.current(ev);
     };
@@ -405,10 +421,24 @@ export function InkCanvas(p: Props) {
     };
     window.addEventListener('pointerup', end, true);
     window.addEventListener('pointercancel', end, true);
+    // last resort: no pen event at all for a while means the stroke is over — save it instead of losing it
+    const watchdog = window.setInterval(() => {
+      const d = drawing.current;
+      if (d?.kind === 'pen' && performance.now() - lastPenEvent > 1500) finalizePenRef.current();
+    }, 400);
+    const bump = (ev: PointerEvent) => { if (ev.pointerType === 'pen') lastPenEvent = performance.now(); };
+    window.addEventListener('pointerdown', bump, true);
+    const hidden = () => { if (document.visibilityState === 'hidden') finalizePenRef.current(); };
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('blur', hidden);
     return () => {
       el.removeEventListener('pointermove', h, true);
       window.removeEventListener('pointerup', end, true);
       window.removeEventListener('pointercancel', end, true);
+      window.removeEventListener('pointerdown', bump, true);
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('blur', hidden);
+      window.clearInterval(watchdog);
     };
   }, []);
 
@@ -541,8 +571,9 @@ export function InkCanvas(p: Props) {
       if (onTop) requestAnimationFrame(() => requestAnimationFrame(done)); else done();
       d.pressure?.learn?.();
       const pen: PenKind = d.pen;
+      const straight = pen === 'highlighter' && tools.straightenHighlight !== false ? straightenHighlight(d.points, tools.sizes.highlighter) : null;
       const stroke: StrokeObj = {
-        id: nanoid(8), type: 'stroke', pen, x: 0, y: 0, points: d.points.map((n: number) => Math.round(n * 100) / 100),
+        id: nanoid(8), type: 'stroke', pen, x: 0, y: 0, points: straight || d.points.map((n: number) => Math.round(n * 100) / 100),
         color: tools.colors[pen], size: tools.sizes[pen],
         opacity: pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity,
         ...(d.rec ? { rec: d.rec } : {}),

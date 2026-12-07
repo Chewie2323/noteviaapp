@@ -164,3 +164,30 @@ export function strokeBounds(o: StrokeObj) {
   const pad = o.size;
   return { x: x0 - pad, y: y0 - pad, w: x1 - x0 + pad * 2, h: y1 - y0 + pad * 2 };
 }
+
+/**
+ * Highlighter auto-straighten: when the pen lifts, a roughly straight (even wobbly) swipe becomes a clean straight line.
+ * Near-horizontal swipes snap to perfectly horizontal (through the average height, so they sit on the text line), near-vertical
+ * ones to vertical. Scribbles, loops and tiny dabs are left exactly as drawn. Returns null when nothing should change.
+ */
+export function straightenHighlight(points: number[], size: number): number[] | null {
+  const n = Math.floor(points.length / 3);
+  if (n < 2) return null;
+  const xs: number[] = [], ys: number[] = [];
+  for (let i = 0; i < n; i++) { xs.push(points[i * 3]); ys.push(points[i * 3 + 1]); }
+  const x0 = xs[0], y0 = ys[0], x1 = xs[n - 1], y1 = ys[n - 1];
+  const dx = x1 - x0, dy = y1 - y0, L = Math.hypot(dx, dy);
+  if (L < Math.max(24, size * 1.2)) return null;                       // a dab or blob, not a line
+  let P = 0;
+  for (let i = 1; i < n; i++) P += Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+  if (L / P < 0.6) return null;                                         // doubles back: a scribble or loop
+  let dev = 0;
+  for (let i = 0; i < n; i++) dev = Math.max(dev, Math.abs((xs[i] - x0) * dy - (ys[i] - y0) * dx) / L);
+  if (dev > Math.max(size * 1.5, L * 0.22)) return null;                // too curved to be meant as a line
+  const deg = Math.abs((Math.atan2(dy, dx) * 180) / Math.PI);
+  const mean = (a: number[]) => a.reduce((t, v) => t + v, 0) / a.length;
+  const r = (v: number) => Math.round(v * 100) / 100;
+  if (deg <= 15 || deg >= 165) { const y = mean(ys); return [r(x0), r(y), -1, r(x1), r(y), -1]; }
+  if (Math.abs(deg - 90) <= 10) { const x = mean(xs); return [r(x), r(y0), -1, r(x), r(y1), -1]; }
+  return [r(x0), r(y0), -1, r(x1), r(y1), -1];
+}

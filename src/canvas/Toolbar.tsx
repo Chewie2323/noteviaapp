@@ -102,6 +102,7 @@ export function Toolbar(p: ToolbarProps) {
               </TB>}>
               <ColorPanel palette={palFor(id === 'highlighter' ? 'highlighter' : 'pen')} current={tools.colors[id]} onPick={applyColor}>
                 <Range label="Thickness" min={id === 'highlighter' ? 8 : 1} max={id === 'highlighter' ? 44 : 24} step={0.5} value={tools.sizes[id]} onChange={(v) => set({ sizes: { ...tools.sizes, [id]: v } })} />
+                {id === 'highlighter' && <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 text-xs"><span>Auto-straighten<span className="block text-[11px] text-muted-foreground">Snaps a wobbly swipe to a straight line</span></span><input type="checkbox" className="size-4 accent-[#7C6FD1]" checked={tools.straightenHighlight !== false} onChange={(e) => set({ straightenHighlight: e.target.checked })} /></label>}
                 {id !== 'highlighter' && <Range label="Opacity" min={10} max={100} value={Math.round(tools.opacity * 100)} onChange={(v) => set({ opacity: v / 100 })} suffix="%" />}
               </ColorPanel>
             </ToolPop>
@@ -166,7 +167,7 @@ export function Toolbar(p: ToolbarProps) {
       </div>
 
       <div className="flex min-h-[46px] items-center gap-2 overflow-x-auto no-scrollbar rounded-2xl border border-border bg-card/80 px-3 py-1.5 backdrop-blur">
-        {t === 'pen' && <span className="shrink-0 text-xs text-muted-foreground">{tools.pen === 'highlighter' ? 'Hold Shift for a straight line · ' : ''}Tap the pen again for colour &amp; thickness</span>}
+        {t === 'pen' && <span className="shrink-0 text-xs text-muted-foreground">{tools.pen === 'highlighter' ? (tools.straightenHighlight !== false ? 'Swipes straighten when you lift · ' : 'Hold Shift for a straight line · ') : ''}Tap the pen again for colour &amp; thickness</span>}
         {t === 'text' && !sel.length && <span className="shrink-0 text-xs text-muted-foreground">Tap the Text tool again for colour &amp; size</span>}
         {t === 'shape' && <span className="shrink-0 text-xs text-muted-foreground">Open the Shapes menu for colour, line, fill &amp; dashes</span>}
         {t === 'eraser' && <><Range label="Eraser size" min={4} max={60} value={tools.eraserSize} onChange={(v) => set({ eraserSize: v })} /><span className="shrink-0 text-xs text-muted-foreground">Erases handwriting and highlights it touches</span></>}
