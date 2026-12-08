@@ -4,7 +4,9 @@ import type Konva from 'konva';
 import { nanoid } from 'nanoid';
 import type { CanvasObject, ConnectorObj, PenKind, ShapeKind, StrokeObj, TableObj, TemplateId } from '@/lib/types';
 import { drawBoardBackground, drawTemplate, FONT } from './paper';
-import { paintStroke, PEN_DEFAULTS, strokeOutline, svgPath, strokePath, createPressureFilter, straightenHighlight } from './strokes';
+import { paintStroke, PEN_DEFAULTS, strokePath, createPressureCapture, straightenHighlight, geometryPath, qxy, qp } from './strokes';
+import { StrokeGeometry, geometryFromPoints } from './inkGeometry';
+import type { LiveInkHooks } from './liveHooks';
 import { connectorEnds, objBox, pointInPoly, shapePoints } from './geometry';
 import { loadImage } from './render';
 import { mathImage } from './math';
@@ -56,6 +58,8 @@ interface Props {
   playback?: { clip: string; ms: number } | null;
   /** tap a stroke to jump the audio to when it was written */
   seekMode?: boolean; onSeek?: (rec: { clip: string; ms: number }) => void;
+  /** live session tap: streams the pen's samples to viewers as they are written (nothing is stored) */
+  live?: LiveInkHooks;
 }
 
 const SELECTABLE: Tool[] = ['select', 'lasso'];
@@ -229,6 +233,7 @@ export function InkCanvas(p: Props) {
   const pos = () => layer.current!.getRelativePointerPosition()!;
 
   const cancelDrawing = () => {
+    if (drawing.current?.kind === 'pen') p.live?.cancel(drawing.current.id);
     drawing.current = null; hideLive();
     setBand(null); setGhost(null); setErasing(new Set()); erased.current = new Set(); lastErase.current = null;
   };
@@ -255,6 +260,7 @@ export function InkCanvas(p: Props) {
     } else tapG.current = null;
     // two-finger pan / pinch on boards
     if ((board || p.onZoom) && pointers.current.size === 2 && Array.from(pointers.current.values()).every((v) => v.type === 'touch' || board)) {
+      if (drawing.current?.kind === 'pen') p.live?.cancel(drawing.current.id);
       drawing.current = null; hideLive(); setBand(null); setGhost(null); setErasing(new Set()); erased.current = new Set();
       const [a, b] = Array.from(pointers.current.values());
       const sc = wrap.current?.closest('[data-scroll]') as HTMLElement | null;
@@ -295,11 +301,21 @@ export function InkCanvas(p: Props) {
     const t = ev.pointerType === 'pen' && !readOnly && ((ev.buttons & 32) || (ev.buttons & 2)) && ['pen', 'highlighter'].includes(tools.tool) ? 'eraser' : tools.tool;
     if (t === 'pen') {
       const pen = tools.pen;
-      const pressure = createPressureFilter();   // smooths raw stylus pressure for this stroke
+      const cap = createPressureCapture(pen);   // the pen's real pressure, stored as reported
       const l = (pen === 'highlighter' ? live : liveInk).current!;
-      drawing.current = { kind: 'pen', pen, node: l, points: [pt.x, pt.y, pressure(ev)], pressure, pointerId: ev.pointerId, rec: p.recClock?.() || undefined };
-      l.setAttr('nvStroke', { id: 'live', type: 'stroke', pen, x: 0, y: 0, points: drawing.current.points, color: tools.colors[pen], size: tools.sizes[pen], opacity: pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity });
+      const p0 = cap.read(ev);
+      const size = tools.sizes[pen], color = tools.colors[pen];
+      const opacity = pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity;
+      const geom = new StrokeGeometry({ size, gain: cap.gain, round: pen !== 'highlighter' });
+      const d: any = drawing.current = {
+        kind: 'pen', pen, node: l, id: nanoid(8), cap, geom, size, color, opacity, pointerId: ev.pointerId, rec: p.recClock?.() || undefined,
+        points: [qxy(pt.x), qxy(pt.y), p0], t: [0], tilt: [ev.tiltX | 0, ev.tiltY | 0], t0: ev.timeStamp, full: false, ended: false,
+      };
+      cap.settle(d.points, 0, p0);
+      geom.push(d.points[0], d.points[1], p0);
+      l.setAttr('nvStroke', { geom, pen, color, opacity, extra: undefined });
       l.visible(true); l.getLayer()?.batchDraw();
+      p.live?.begin({ id: d.id, pen, color, size, opacity, gain: cap.gain }, d);
     } else if (t === 'eraser') {
       drawing.current = { kind: 'eraser' }; erased.current = new Set(); lastErase.current = null; eraseAt(pt.x, pt.y);
     } else if (t === 'lasso' || (t === 'select' && !onObject)) {
@@ -360,27 +376,41 @@ export function InkCanvas(p: Props) {
     const toLocal = (cx: number, cy: number) => inv.point({ x: cx - box.left, y: cy - box.top });
     const pts: number[] = d.points;
     const coalesced: PointerEvent[] = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
+    const isUp = ev.type === 'pointerup';
+    let added = false;
     for (const ce of coalesced.length ? coalesced : [ev]) {
       const q = toLocal(ce.clientX, ce.clientY);
+      const x = qxy(q.x), y = qxy(q.y);
       const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
-      if ((lx - q.x) ** 2 + (ly - q.y) ** 2 < 0.2) continue;   // ~0.45px: keeps small loops and tone marks intact
-      if (d.pen === 'highlighter' && ev.shiftKey) { pts.length = 3; pts.push(q.x, pts[1], -1); }
-      else pts.push(q.x, q.y, d.pressure(ce));
+      if ((lx - x) ** 2 + (ly - y) ** 2 < 0.09) continue;   // ~0.3px: the same sample; anything bigger is real handwriting
+      if (d.pen === 'highlighter' && ev.shiftKey) {   // straight-line mode rewrites the stroke: viewers get it in full at the end
+        pts.length = 3; d.t.length = 1; d.tilt.length = 2; d.geom = new StrokeGeometry({ size: d.size, gain: 0, round: false });
+        d.geom.push(pts[0], pts[1], -1); pts.push(x, y, -1); d.t.push(Math.round(ce.timeStamp - d.t0)); d.tilt.push(0, 0); d.geom.push(x, y, -1);
+        d.full = true; added = true; continue;
+      }
+      const pr = d.cap.read(ce, isUp);
+      pts.push(x, y, pr); d.t.push(Math.max(0, Math.round(ce.timeStamp - d.t0))); d.tilt.push(ce.tiltX | 0, ce.tiltY | 0);
+      if (d.cap.settle(pts, pts.length - 1, pr)) {   // the first samples got their real pressure late: redo the preview and give viewers the final points in full
+        d.full = true; d.geom = geometryFromPoints(pts, { size: d.size, gain: d.cap.gain, round: d.pen !== 'highlighter' });
+      } else d.geom.push(x, y, pr);
+      added = true;
     }
-    // Preview only: let the browser's own prediction lead the pen tip (iOS Safari 18.2+). Never stored.
+    if (added) p.live?.points(d.id, d);
+    // Preview only: let the browser's own prediction lead the pen tip (iOS Safari 18.2+). Never stored, never sent.
     const live0 = d.node.getAttr('nvStroke');
     if (live0) {
       const ahead: number[] = [];
-      if (d.pen !== 'highlighter' && ev.pointerType === 'pen' && ev.getPredictedEvents) {
+      if (d.pen !== 'highlighter' && ev.pointerType === 'pen' && !isUp && ev.getPredictedEvents) {
         const last = pts.length - 3;
         let px = pts[last], py = pts[last + 1];
+        const pp = pts[last + 2] > 0 ? pts[last + 2] : -1;
         for (const pe of ev.getPredictedEvents().slice(0, 4)) {
           const q = toLocal(pe.clientX, pe.clientY);
           if (Math.hypot(q.x - px, q.y - py) > 24) break;   // ignore a jump the pen could not plausibly make in one frame
-          ahead.push(q.x, q.y, pts[last + 2]); px = q.x; py = q.y;
+          ahead.push(q.x, q.y, pp); px = q.x; py = q.y;
         }
       }
-      d.node.setAttr('nvStroke', { ...live0, points: ahead.length ? pts.concat(ahead) : pts });
+      d.node.setAttr('nvStroke', { ...live0, geom: d.geom, extra: ahead.length ? ahead : undefined });
     }
     d.node.getLayer()?.batchDraw();
   };
@@ -417,6 +447,7 @@ export function InkCanvas(p: Props) {
     const end = (ev: PointerEvent) => {
       const d = drawing.current;
       if (!d || d.kind !== 'pen' || ev.pointerId !== d.pointerId) return;
+      if (ev.type === 'pointerup') penMoveRef.current(ev);   // the last position before the pen lifted is part of the stroke
       onUpRef.current({ evt: ev } as any);
     };
     window.addEventListener('pointerup', end, true);
@@ -569,15 +600,16 @@ export function InkCanvas(p: Props) {
       const node = d.node, onTop = node === liveInk.current && tools.opacity >= 1;
       const done = () => { if (drawing.current?.node === node) return; node.visible(false); node.getLayer()?.batchDraw(); };
       if (onTop) requestAnimationFrame(() => requestAnimationFrame(done)); else done();
-      d.pressure?.learn?.();
+      d.cap?.finish(d.points);
       const pen: PenKind = d.pen;
       const straight = pen === 'highlighter' && tools.straightenHighlight !== false ? straightenHighlight(d.points, tools.sizes.highlighter) : null;
+      if (straight) d.full = true;
       const stroke: StrokeObj = {
-        id: nanoid(8), type: 'stroke', pen, x: 0, y: 0, points: straight || d.points.map((n: number) => Math.round(n * 100) / 100),
-        color: tools.colors[pen], size: tools.sizes[pen],
-        opacity: pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity,
+        id: d.id, type: 'stroke', pen, x: 0, y: 0, points: straight || d.points.slice(),
+        color: d.color, size: d.size, opacity: d.opacity, v: 2, pg: d.cap.gain,
         ...(d.rec ? { rec: d.rec } : {}),
       };
+      p.live?.end(stroke, d, d.full);
       p.onCommit([...objects, stroke]);
     } else if (d.kind === 'eraser') {
       const gone = erased.current;
@@ -778,11 +810,11 @@ export function InkCanvas(p: Props) {
   const ed = editing ? byId.get(editing.id) as any : null;
 
   const liveScene = (ctx: any, shape: Konva.Shape) => {
-    const s = shape.getAttr('nvStroke') as StrokeObj | undefined;
-    if (!s || s.points.length < 3) return;
+    const s = shape.getAttr('nvStroke') as { geom: StrokeGeometry; pen: PenKind; color: string; opacity: number; extra?: number[] } | undefined;
+    if (!s || s.geom.count < 1) return;
     const c = ctx._context as CanvasRenderingContext2D;
     c.save(); c.globalAlpha = s.opacity ?? 1; if (s.pen === 'highlighter') c.globalCompositeOperation = 'multiply';
-    c.fillStyle = s.color; c.fill(new Path2D(svgPath(strokeOutline(s.points, s.pen, s.size)))); c.restore();
+    c.fillStyle = s.color; c.fill(geometryPath(s.geom, s.extra)); c.restore();
   };
   const touchAction = readOnly || (tools.tool === 'hand' && !board) ? 'auto' : 'none';
   const cursor = ({ pen: 'crosshair', eraser: 'cell', text: 'text', sticky: 'copy', node: 'copy', table: 'copy', math: 'copy', hand: 'grab', lasso: 'crosshair', select: 'default', shape: 'crosshair', connector: 'pointer' } as Record<Tool, string>)[tools.tool];
