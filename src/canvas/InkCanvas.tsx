@@ -445,12 +445,23 @@ export function InkCanvas(p: Props) {
   };
   const finalizePenRef = useRef(finalizePen);
   finalizePenRef.current = finalizePen;
+  /** Strokes are only faded while an erase is in progress; if none is, finish the erase so nothing stays stuck at 15%. */
+  const healErase = () => {
+    if (drawing.current?.kind === 'eraser' || erased.current.size === 0) return;
+    const gone = new Set(erased.current);
+    erased.current = new Set(); lastErase.current = null; setErasing(new Set());
+    p.onCommit((prev) => prev.filter((o) => !gone.has(o.id)));
+  };
+  const healEraseRef = useRef(healErase);
+  healEraseRef.current = healErase;
   useEffect(() => {
     const el = wrap.current;
     if (!el) return;
     let lastPenEvent = performance.now();
     const h = (ev: PointerEvent) => {
       const d = drawing.current;
+      // an eraser pen that is hovering again (nothing pressed) has lifted, even if Konva never reported it
+      if (d && d.kind === 'eraser' && ev.pointerType === 'pen' && ev.pointerId === d.pointerId && ev.buttons === 0) { onUpRef.current({ evt: ev } as any); return; }
       if (!d || d.kind !== 'pen' || ev.pointerId !== d.pointerId || gesture.current) return;
       lastPenEvent = performance.now();
       // a pen that is hovering (nothing pressed) has lifted, even if the "up" event never arrived
@@ -478,6 +489,7 @@ export function InkCanvas(p: Props) {
     const watchdog = window.setInterval(() => {
       const d = drawing.current;
       if (d?.kind === 'pen' && performance.now() - lastPenEvent > 6000) finalizePenRef.current();
+      healEraseRef.current();
     }, 1000);
     const bump = (ev: PointerEvent) => { if (ev.pointerType === 'pen') lastPenEvent = performance.now(); };
     for (const t of ['pointerdown', 'pointermove', 'pointerover', 'pointerenter'] as const) window.addEventListener(t, bump, true);
@@ -603,6 +615,11 @@ export function InkCanvas(p: Props) {
         return;
       }
     }
+    // A stale pinch gesture (an up that never arrived) must never swallow the up of the pen / eraser that is drawing right now:
+    // that left erased strokes stuck faded, because the erase was only ever committed from here.
+    const cur = drawing.current;
+    const ownUp = !!cur && (cur.kind === 'pen' || cur.kind === 'eraser') && (!e || e.evt.pointerId === cur.pointerId);
+    if (ownUp) gesture.current = null;
     if (gesture.current) { if (pointers.current.size < 2) gesture.current = null; return; }
     const d = drawing.current;
     drawing.current = null;
