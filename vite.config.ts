@@ -14,6 +14,7 @@ export default defineConfig(({ mode }) => {
       react(),
       ...(single ? [viteSingleFile()] : [VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: false,   // registered by hand in src/main.tsx so the native (Capacitor) app can skip it
         includeAssets: ['brand/icon-32.png', 'brand/icon-192.png', 'brand/icon-512.png'],
         manifest: {
           name: 'Notevia', short_name: 'Notevia', description: 'One space. Endless learning.',

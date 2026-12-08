@@ -4,6 +4,14 @@ import { nanoid } from 'nanoid';
 import type { CanvasObject, NodeObj } from '@/lib/types';
 import { db } from '@/lib/backend';
 
+/**
+ * A change to a page's objects. Editors receive either the new list or, preferably, a function of the CURRENT list:
+ * a stroke must be appended to whatever is on the page when the pen lifts, never to the list from an older render,
+ * otherwise a quick second stroke silently wipes the first.
+ */
+export type ObjUpdate = CanvasObject[] | ((prev: CanvasObject[]) => CanvasObject[]);
+export const applyUpdate = (u: ObjUpdate, prev: CanvasObject[]): CanvasObject[] => (typeof u === 'function' ? u(prev) : u);
+
 /** Per-page undo / redo. */
 export function useHistory() {
   const stacks = useRef(new Map<string, { past: CanvasObject[][]; future: CanvasObject[][] }>());
@@ -68,18 +76,24 @@ export async function storeImage(prefix: string, file: File, maxW = 420) {
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 export interface Saver {
-  schedule: (key: string, fn: () => Promise<void>, ms?: number) => void;
+  /**
+   * Queue a save. `fn` is told whether it is still the most recent save scheduled for `key` (check it before deleting a local
+   * draft). At most one save per key is ever in flight, and a newer queued save always runs after, and so wins over, an older one.
+   */
+  schedule: (key: string, fn: (isLatest: () => boolean) => Promise<void>, ms?: number) => void;
   /** Run any queued saves right now (used when the tab is hidden or the editor closes). */
   flush: () => void;
   subscribe: (cb: () => void) => () => void;
   getState: () => SaveState;
 }
 /**
- * Autosave with a debounce. Two things keep it from disturbing handwriting:
+ * Autosave with a debounce. Three things keep it safe and out of the way of handwriting:
  *  1. The save status lives OUTSIDE React state. If the editor owned it, every "Saving…" / "Saved" flip would re-render
  *     the editor and canvas mid-stroke. Only <SaveBadge> subscribes, so only the little badge re-renders.
  *  2. The save itself (serialising the page, the network request, the Realtime echo) waits until the pen has been
  *     lifted for a moment, instead of firing in the gap between two strokes.
+ *  3. Saves are serialised per key. Two whole-page writes for the same page are never in flight together, so an older
+ *     request finishing last can no longer put old ink back on the server.
  * The returned object is stable for the component's lifetime.
  */
 function createSaver(): Saver {
@@ -87,16 +101,25 @@ function createSaver(): Saver {
   const subs = new Set<() => void>();
   const set = (s: SaveState) => { if (s !== state) { state = s; subs.forEach((f) => f()); } };
   const timers: Record<string, any> = {};
-  const queued: Record<string, () => Promise<void>> = {};
+  const queued: Record<string, (isLatest: () => boolean) => Promise<void>> = {};
+  const seqs: Record<string, number> = {};        // latest sequence number handed out per key
+  const running: Record<string, boolean> = {};    // a save for this key is in flight
+  const flushAfter: Record<string, boolean> = {}; // flush() was called while a save was in flight
   let pending = 0;
-  const run = async (key: string) => {
+  const run = async (key: string, force = false) => {
+    if (running[key]) { if (force) flushAfter[key] = true; return; }   // the in-flight save re-runs the queue when it finishes
     const fn = queued[key];
     if (!fn) return;
-    delete queued[key]; delete timers[key];
-    pending++;
-    try { await fn(); set(pending > 1 ? 'saving' : 'saved'); }
+    delete queued[key]; clearTimeout(timers[key]); delete timers[key];
+    const mine = seqs[key];
+    running[key] = true; pending++;
+    try { await fn(() => seqs[key] === mine); set(pending > 1 || queued[key] ? 'saving' : 'saved'); }
     catch (e) { console.error(e); set('error'); setTimeout(() => { if (!queued[key]) schedule(key, fn, 3000); }, 0); }   // never overwrite a newer queued save with this older one
-    finally { pending--; }
+    finally {
+      pending--; running[key] = false;
+      const again = flushAfter[key]; delete flushAfter[key];
+      if (queued[key]) { if (again) run(key, true); else arm(key, 0); }   // a newer save arrived while this one was in flight: run it next
+    }
   };
   const arm = (key: string, ms: number) => {
     clearTimeout(timers[key]);
@@ -106,11 +129,12 @@ function createSaver(): Saver {
     }, ms);
   };
   const schedule: Saver['schedule'] = (key, fn, ms = 900) => {
+    seqs[key] = (seqs[key] ?? 0) + 1;   // anything scheduled earlier is no longer "the latest"
     queued[key] = fn;
     set('saving');
     arm(key, ms);
   };
-  const flush = () => { Object.keys(queued).forEach((k) => { clearTimeout(timers[k]); run(k); }); };
+  const flush = () => { Object.keys(queued).forEach((k) => { clearTimeout(timers[k]); run(k, true); }); };
   return { schedule, flush, subscribe: (cb) => { subs.add(cb); return () => { subs.delete(cb); }; }, getState: () => state };
 }
 export function useSaver(): Saver {

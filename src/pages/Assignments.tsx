@@ -19,7 +19,7 @@ import { ResourcePicker } from '@/components/ResourcePicker';
 import { Viewer } from '@/components/Viewer';
 import { InkCanvas, DEFAULT_TOOLS, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
-import { selectionOps, useHistory } from '@/canvas/useInk';
+import { applyUpdate, selectionOps, useHistory, type ObjUpdate } from '@/canvas/useInk';
 import { openPdf, renderPdfPage, PDFDoc } from '@/lib/pdf';
 import { createNotebook } from '@/lib/actions';
 import { cn, fileKind, formatBytes, fmtDateTime, safeName, saveBlob, timeAgo, toLocalInput } from '@/lib/utils';
@@ -348,7 +348,9 @@ function SubmissionAnnotator({ s, fileIndex, onClose, readOnly }: { s: Submissio
   const [doc, setDoc] = useState<PDFDoc | null>(null);
   const [n, setN] = useState(1);
   const [bg, setBg] = useState<{ canvas: HTMLCanvasElement; w: number; h: number } | null>(null);
-  const [data, setData] = useState<Record<string, CanvasObject[]>>(s.annotations || {});
+  const [data, setDataState] = useState<Record<string, CanvasObject[]>>(s.annotations || {});
+  const dataRef = useRef<Record<string, CanvasObject[]>>(s.annotations || {});
+  const setData = (d: Record<string, CanvasObject[]>) => { dataRef.current = d; setDataState(d); };
   const [tools, setTools] = useState<ToolState>({ ...DEFAULT_TOOLS, colors: { ...DEFAULT_TOOLS.colors, ballpoint: '#D04C4C' } });
   const [selected, setSelected] = useState<string[]>([]);
   const [zoom, setZoom] = useState(1);
@@ -364,21 +366,21 @@ function SubmissionAnnotator({ s, fileIndex, onClose, readOnly }: { s: Submissio
   }, []);
   useEffect(() => { if (doc) renderPdfPage(doc, n, 794, 2).then((r) => setBg({ canvas: r.canvas, w: 794, h: Math.round(r.height) })); }, [doc, n]);
   useEffect(() => { const w = wrap.current?.clientWidth || 800; setZoom(Math.min(1, (w - 24) / 794)); }, [bg]);
-  const commit = (o: CanvasObject[], rec = true) => { if (rec) hist.push(key, objs); setData((d) => ({ ...d, [key]: o })); };
-  const ops = selectionOps(objs, selected);
+  // builds on the newest marks (dataRef), so a quick second stroke can't overwrite the first
+  const commit = (u: ObjUpdate, rec = true) => { const before = dataRef.current[key] || []; const o = applyUpdate(u, before); if (o === before) return; if (rec) hist.push(key, before); setData({ ...dataRef.current, [key]: o }); };
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent size="xl">
         <DialogHeader><DialogTitle className="truncate pr-8">{readOnly ? 'Marked-up' : 'Annotate'} · {f.name}</DialogTitle></DialogHeader>
         <DialogBody>
-          {!readOnly && <div className="mb-3"><Toolbar tools={tools} setTools={setTools} canUndo={hist.canUndo(key)} canRedo={hist.canRedo(key)} onUndo={() => { const v = hist.undo(key, objs); if (v) commit(v, false); }} onRedo={() => { const v = hist.redo(key, objs); if (v) commit(v, false); }}
-            zoom={zoom} setZoom={setZoom} selection={objs.filter((o) => selected.includes(o.id))} onPatch={(fn) => commit(ops.patch(fn))} onDelete={() => { commit(ops.remove()); setSelected([]); }} onDuplicate={() => { const r = ops.duplicate(); commit(r.objects); setSelected(r.ids); }} onOrder={(fr) => commit(ops.order(fr))} /></div>}
+          {!readOnly && <div className="mb-3"><Toolbar tools={tools} setTools={setTools} canUndo={hist.canUndo(key)} canRedo={hist.canRedo(key)} onUndo={() => { const v = hist.undo(key, dataRef.current[key] || []); if (v) commit(v, false); }} onRedo={() => { const v = hist.redo(key, dataRef.current[key] || []); if (v) commit(v, false); }}
+            zoom={zoom} setZoom={setZoom} selection={objs.filter((o) => selected.includes(o.id))} onPatch={(fn) => commit((prev) => selectionOps(prev, selected).patch(fn))} onDelete={() => { commit((prev) => selectionOps(prev, selected).remove()); setSelected([]); }} onDuplicate={() => { let ids: string[] = []; commit((prev) => { const r = selectionOps(prev, selected).duplicate(); ids = r.ids; return r.objects; }); setSelected(ids); }} onOrder={(fr) => commit((prev) => selectionOps(prev, selected).order(fr))} /></div>}
           <div ref={wrap} data-scroll className="max-h-[60vh] overflow-auto rounded-xl bg-ivory p-3 dark:bg-background">
             {bg ? <div className="mx-auto w-fit shadow-lift"><InkCanvas key={key} width={bg.w} height={bg.h} zoom={zoom} objects={objs} onCommit={commit} selected={selected} onSelect={setSelected} tools={tools} background={{ kind: 'image', image: bg.canvas }} readOnly={readOnly} pencilOnly={!!app.user.settings?.pencil_only} /></div> : <div className="grid place-items-center py-20"><Spinner /></div>}
           </div>
           {doc && doc.numPages > 1 && <div className="mt-3 flex items-center justify-center gap-3 text-sm"><Button size="icon" variant="ghost" aria-label="Previous page" disabled={n === 1} onClick={() => setN(n - 1)}><ChevronLeft /></Button>Page {n} / {doc.numPages}<Button size="icon" variant="ghost" aria-label="Next page" disabled={n === doc.numPages} onClick={() => setN(n + 1)}><ChevronRight /></Button></div>}
         </DialogBody>
-        <DialogFooter>{readOnly ? <Button onClick={onClose}>Close</Button> : <><Button variant="ghost" onClick={onClose}>Cancel</Button><Button onClick={async () => { await db.update('submissions', s.id, { annotations: data }); app.toast('Annotations saved — the student sees them when you return the work'); onClose(); }}>Save annotations</Button></>}</DialogFooter>
+        <DialogFooter>{readOnly ? <Button onClick={onClose}>Close</Button> : <><Button variant="ghost" onClick={onClose}>Cancel</Button><Button onClick={async () => { await db.update('submissions', s.id, { annotations: dataRef.current }); app.toast('Annotations saved — the student sees them when you return the work'); onClose(); }}>Save annotations</Button></>}</DialogFooter>
       </DialogContent>
     </Dialog>
   );

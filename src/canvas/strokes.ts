@@ -78,16 +78,21 @@ function pressureToStored(p: number, base: number, k: number): number {
 export function createPressureFilter() {
   const k = PRESSURE_LEVELS[getPressureLevel()].factor;
   const base = getPressureBase();
-  let s: number | null = null, n = 0, sum = 0;
+  let s: number | null = null, n = 0, sum = 0, lo = Infinity, hi = -Infinity;
   const f = (e: { pointerType: string; pressure: number }): number => {
     if (e.pointerType !== 'pen' || k === 0) return -1;
     let raw = e.pressure > 0 ? Math.min(1, e.pressure) : base;
     if (n < 3) raw = Math.max(raw, base);
-    n++; sum += raw;
+    n++; sum += raw; lo = Math.min(lo, e.pressure); hi = Math.max(hi, e.pressure);
     s = s === null ? raw : s + (raw - s) * 0.35;
     return pressureToStored(s, base, k);
   };
-  f.learn = () => { if (n >= 8) learnPressureBase(sum / n); };
+  f.learn = () => {
+    // A real Pencil stroke always varies in pressure. If a whole pen stroke reported one constant value (usually 0 or 0.5), the
+    // pressure data is not reaching us (coalesced events, a webview quirk) — leave a trace so it can be diagnosed on-device.
+    if (n >= 8 && hi - lo < 0.001) console.debug(`[nv] pen stroke with no varying pressure (${n} samples, raw=${hi})`);
+    if (n >= 8) learnPressureBase(sum / n);
+  };
   return f;
 }
 

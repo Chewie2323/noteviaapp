@@ -10,7 +10,7 @@ import { atLeast } from '@/lib/access';
 import { usePencilActions } from '@/canvas/usePencil';
 import { InkCanvas, DEFAULT_TOOLS, ToolState, View } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
-import { addMindNode, selectionOps, storeImage, useHistory, useSaver } from '@/canvas/useInk';
+import { addMindNode, applyUpdate, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 import { renderBoard } from '@/canvas/render';
 import { objBox } from '@/canvas/geometry';
 import { measureMath } from '@/canvas/math';
@@ -32,7 +32,10 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
   const nav = useNavigate();
   const app = useApp();
   const { row: nb, loading } = useRow<Notebook>('notebooks', id);
-  const [page, setPage] = useState<NotebookPage | null>(null);
+  const [page, setPageState] = useState<NotebookPage | null>(null);
+  const pageRef = useRef<NotebookPage | null>(null);
+  // ref is updated synchronously so a commit made before React re-renders still builds on the newest page
+  const setPage = useCallback((n: NotebookPage | null) => { pageRef.current = n; setPageState(n); }, []);
   const [tools, setTools] = useLocalState<ToolState>('nv-board-tools-v2', { ...DEFAULT_TOOLS, tool: 'pen' });
   usePencilActions(tools, setTools);
   const [selected, setSelected] = useState<string[]>([]);
@@ -59,17 +62,18 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
     ro.observe(el); return () => ro.disconnect();
   }, [!!page]);
 
-  const setObjects = useCallback((objs: CanvasObject[], record = true) => {
-    if (!page) return;
-    if (record) hist.push(page.id, page.objects);
-    const next = { ...page, objects: objs };
-    setPage(next);
-    saver.schedule(page.id, async () => { await db.update('notebook_pages', page.id, { objects: objs, updated_at: now() }, true); await db.update('notebooks', page.notebook_id, { updated_at: now() }, true); });
-  }, [page]);
-  const ops = page ? selectionOps(page.objects, selected) : null;
-  const undo = () => { if (page) { const v = hist.undo(page.id, page.objects); if (v) setObjects(v, false); } };
-  const redo = () => { if (page) { const v = hist.redo(page.id, page.objects); if (v) setObjects(v, false); } };
-  const addChild = (sibling: boolean) => { if (!page || selected.length !== 1) return false; const r = addMindNode(page.objects, selected[0], sibling); if (!r) return false; setObjects(r.objects); setSelected([r.id]); return true; };
+  const setObjects = useCallback((u: ObjUpdate, record = true) => {
+    const cur = pageRef.current;
+    if (!cur) return;
+    const objs = applyUpdate(u, cur.objects);
+    if (objs === cur.objects) return;
+    if (record) hist.push(cur.id, cur.objects);
+    setPage({ ...cur, objects: objs });
+    saver.schedule(cur.id, async () => { await db.update('notebook_pages', cur.id, { objects: objs, updated_at: now() }, true); await db.update('notebooks', cur.notebook_id, { updated_at: now() }, true); });
+  }, [setPage]);
+  const undo = () => { const cur = pageRef.current; if (cur) { const v = hist.undo(cur.id, cur.objects); if (v) setObjects(v, false); } };
+  const redo = () => { const cur = pageRef.current; if (cur) { const v = hist.redo(cur.id, cur.objects); if (v) setObjects(v, false); } };
+  const addChild = (sibling: boolean) => { const cur = pageRef.current; if (!cur || selected.length !== 1) return false; const r = addMindNode(cur.objects, selected[0], sibling); if (!r) return false; setObjects(r.objects); setSelected([r.id]); return true; };
   const setZoom = (z: number) => setView((v) => { const cx = size.w / 2, cy = size.h / 2; return { scale: z, x: cx - ((cx - v.x) / v.scale) * z, y: cy - ((cy - v.y) / v.scale) * z }; });
   const centre = () => ({ x: (size.w / 2 - view.x) / view.scale, y: (size.h / 2 - view.y) / view.scale });
   const fitAll = () => {
@@ -84,20 +88,20 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
   useKeyShortcuts({
     'mod+z': undo, 'mod+shift+z': redo, v: () => setTools({ ...tools, tool: 'select' }), p: () => setTools({ ...tools, tool: 'pen' }), h: () => setTools({ ...tools, tool: 'hand' }),
     e: () => setTools({ ...tools, tool: 'eraser' }), t: () => setTools({ ...tools, tool: 'text' }), n: () => setTools({ ...tools, tool: 'node' }), s: () => setTools({ ...tools, tool: 'sticky' }),
-    tab: () => addChild(false), enter: () => addChild(true), 'mod+d': () => { if (ops && selected.length) { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); } },
+    tab: () => addChild(false), enter: () => addChild(true), 'mod+d': () => { if (selected.length) { let ids: string[] = []; setObjects((prev) => { const r = selectionOps(prev, selected).duplicate(); ids = r.ids; return r.objects; }); setSelected(ids); } },
     escape: () => { setSelected([]); return false; },
   }, [page, selected, tools, view]);
 
   const onImage = async (f: File) => {
     if (!nb || !page) return;
     const r = await storeImage(`${nb.owner_id}/${nb.id}`, f, 520); const c = centre();
-    setObjects([...page.objects, { id: nanoid(8), type: 'image', x: c.x - r.w / 2, y: c.y - r.h / 2, w: r.w, h: r.h, src: r.src }]);
+    setObjects((prev) => [...prev, { id: nanoid(8), type: 'image', x: c.x - r.w / 2, y: c.y - r.h / 2, w: r.w, h: r.h, src: r.src }]);
   };
   const saveMath = (latex: string) => {
     if (!page || !mathAt) return;
     const fontSize = mathAt.obj?.fontSize || 26, color = mathAt.obj?.color || tools.textColor, { w, h } = measureMath(latex, fontSize);
-    if (mathAt.obj) setObjects(page.objects.map((o) => (o.id === mathAt.obj!.id ? { ...o, latex, w, h } as MathObj : o)));
-    else { const at = mathAt.at || centre(); setObjects([...page.objects, { id: nanoid(8), type: 'math', latex, fontSize, color, w, h, x: at.x, y: at.y - h / 2 }]); }
+    if (mathAt.obj) setObjects((prev) => prev.map((o) => (o.id === mathAt.obj!.id ? { ...o, latex, w, h } as MathObj : o)));
+    else { const at = mathAt.at || centre(); setObjects((prev) => [...prev, { id: nanoid(8), type: 'math', latex, fontSize, color, w, h, x: at.x, y: at.y - h / 2 }]); }
     setMathAt(null);
   };
   const exportAs = async (fmt: 'png' | 'pdf') => {
@@ -147,8 +151,8 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
         <div className="px-3 pb-2 sm:px-4">
           <Toolbar tools={tools} setTools={setTools} canUndo={hist.canUndo(page.id)} canRedo={hist.canRedo(page.id)} onUndo={undo} onRedo={redo} zoom={view.scale} setZoom={setZoom}
             onImage={onImage} selection={selObjs} hint={hint} onAddChild={addChild}
-            onPatch={(fn) => ops && setObjects(ops.patch(fn))} onDelete={() => { if (ops) { setObjects(ops.remove()); setSelected([]); } }}
-            onDuplicate={() => { if (ops) { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); } }} onOrder={(f) => ops && setObjects(ops.order(f))} />
+            onPatch={(fn) => setObjects((prev) => selectionOps(prev, selected).patch(fn))} onDelete={() => { setObjects((prev) => selectionOps(prev, selected).remove()); setSelected([]); }}
+            onDuplicate={() => { let ids: string[] = []; setObjects((prev) => { const r = selectionOps(prev, selected).duplicate(); ids = r.ids; return r.objects; }); setSelected(ids); }} onOrder={(f) => setObjects((prev) => selectionOps(prev, selected).order(f))} />
         </div>
       )}
       <div className="flex min-h-0 flex-1 gap-3 px-3 pb-3 sm:px-4">

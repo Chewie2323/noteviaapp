@@ -7,6 +7,7 @@ import type { NotebookPage } from './types';
  */
 export type PageDraft = { at: number; patch: Pick<NotebookPage, 'objects' | 'audio' | 'template' | 'paper_size' | 'orientation'> };
 const key = (pageId: string) => `nv:draft:page:${pageId}`;
-export const saveDraft = (pageId: string, patch: PageDraft['patch']) => set(key(pageId), { at: Date.now(), patch } as PageDraft).catch(() => {});
+/** `at` is when the writing was produced (not when the draft happened to be stored), so it can be compared with the page's saved `updated_at`. */
+export const saveDraft = (pageId: string, patch: PageDraft['patch'], at = Date.now()) => set(key(pageId), { at, patch } as PageDraft).catch(() => {});
 export const loadDraft = (pageId: string) => get<PageDraft>(key(pageId)).catch(() => undefined);
 export const clearDraft = (pageId: string) => del(key(pageId)).catch(() => {});

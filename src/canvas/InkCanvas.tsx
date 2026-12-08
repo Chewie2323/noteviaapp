@@ -7,6 +7,7 @@ import { drawBoardBackground, drawTemplate, FONT } from './paper';
 import { paintStroke, PEN_DEFAULTS, strokeOutline, svgPath, strokePath, createPressureFilter, straightenHighlight } from './strokes';
 import { connectorEnds, objBox, pointInPoly, shapePoints } from './geometry';
 import { loadImage } from './render';
+import type { ObjUpdate } from './useInk';
 import { mathImage } from './math';
 import { accentColors } from '@/lib/theme';
 
@@ -41,7 +42,8 @@ interface Props {
   onZoom?: (z: number) => void;             // page mode: pinch / ctrl+wheel zoom
   view?: View; onView?: (v: View) => void;  // board mode
   objects: CanvasObject[];
-  onCommit: (objs: CanvasObject[]) => void;
+  /** Receives either a new list or (everything in here) a function of the CURRENT list, so a commit can never be built from a stale render. */
+  onCommit: (next: ObjUpdate) => void;
   selected: string[]; onSelect: (ids: string[]) => void;
   tools: ToolState;
   background: CanvasBackground;
@@ -183,7 +185,7 @@ export function InkCanvas(p: Props) {
 
   const removeIds = (ids: string[]) => {
     const kill = new Set(ids);
-    p.onCommit(objects.filter((o) => !kill.has(o.id) && !(o.type === 'connector' && (kill.has(o.from) || kill.has(o.to)))));
+    p.onCommit((prev) => prev.filter((o) => !kill.has(o.id) && !(o.type === 'connector' && (kill.has(o.from) || kill.has(o.to)))));
   };
 
   // board: wheel to pan / ctrl+wheel to zoom
@@ -282,7 +284,7 @@ export function InkCanvas(p: Props) {
     cancelDrawing(); setBand(null);
     const pt = pos();
     const id = nanoid(8);
-    p.onCommit([...objects, { id, type: 'text', x: pt.x, y: pt.y - tools.fontSize / 2, text: '', fontSize: tools.fontSize, color: tools.textColor, width: 380 }]);
+    p.onCommit((prev) => [...prev, { id, type: 'text', x: pt.x, y: pt.y - tools.fontSize / 2, text: '', fontSize: tools.fontSize, color: tools.textColor, width: 380 }]);
     setTimeout(() => setEditing({ id }), 20);
   };
 
@@ -312,21 +314,21 @@ export function InkCanvas(p: Props) {
       setGhost({ id: 'ghost', type: 'shape', shape: tools.shape, x: pt.x, y: pt.y, w: 1, h: 1, stroke: tools.shapeColor, fill: tools.fill, size: tools.shapeSize, dash: tools.dash, opacity: tools.opacity });
     } else if (t === 'text' && !onObject) {
       const id = nanoid(8);
-      p.onCommit([...objects, { id, type: 'text', x: pt.x, y: pt.y - tools.fontSize / 2, text: '', fontSize: tools.fontSize, color: tools.textColor, width: 380 }]);
+      p.onCommit((prev) => [...prev, { id, type: 'text', x: pt.x, y: pt.y - tools.fontSize / 2, text: '', fontSize: tools.fontSize, color: tools.textColor, width: 380 }]);
       setTimeout(() => setEditing({ id }), 20);
     } else if (t === 'sticky' && !onObject) {
       const id = nanoid(8);
-      p.onCommit([...objects, { id, type: 'sticky', x: pt.x - 90, y: pt.y - 30, w: 190, h: 160, text: '', color: tools.stickyColor, rotation: -1 }]);
+      p.onCommit((prev) => [...prev, { id, type: 'sticky', x: pt.x - 90, y: pt.y - 30, w: 190, h: 160, text: '', color: tools.stickyColor, rotation: -1 }]);
       setTimeout(() => setEditing({ id }), 20);
     } else if (t === 'node' && !onObject) {
       const id = nanoid(8);
-      p.onCommit([...objects, { id, type: 'node', x: pt.x - 80, y: pt.y - 24, w: 160, h: 48, text: '', color: tools.nodeColor, parent: null }]);
+      p.onCommit((prev) => [...prev, { id, type: 'node', x: pt.x - 80, y: pt.y - 24, w: 160, h: 48, text: '', color: tools.nodeColor, parent: null }]);
       p.onSelect([id]);
       setTimeout(() => setEditing({ id }), 20);
     } else if (t === 'table' && !onObject) {
       const id = nanoid(8);
       const tbl: TableObj = { id, type: 'table', x: pt.x, y: pt.y, colWidths: [140, 140, 140], rowHeight: 36, cells: [['Heading', 'Heading', 'Heading'], ['', '', ''], ['', '', '']], header: true, color: '#E4DDFB' };
-      p.onCommit([...objects, tbl]); p.onSelect([id]);
+      p.onCommit((prev) => [...prev, tbl]); p.onSelect([id]);
     } else if (t === 'math' && !onObject) {
       p.onRequestMath?.(pt);
     }
@@ -360,29 +362,48 @@ export function InkCanvas(p: Props) {
     const toLocal = (cx: number, cy: number) => inv.point({ x: cx - box.left, y: cy - box.top });
     const pts: number[] = d.points;
     const coalesced: PointerEvent[] = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
+    // Some WebKit builds report 0 pressure on every coalesced event while the main event carries the real value:
+    // fall back to the main event's pressure rather than treating the whole batch as "no pressure".
+    const coalescedHasPressure = coalesced.some((c) => c.pressure > 0);
     for (const ce of coalesced.length ? coalesced : [ev]) {
       const q = toLocal(ce.clientX, ce.clientY);
       const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
       if ((lx - q.x) ** 2 + (ly - q.y) ** 2 < 0.2) continue;   // ~0.45px: keeps small loops and tone marks intact
       if (d.pen === 'highlighter' && ev.shiftKey) { pts.length = 3; pts.push(q.x, pts[1], -1); }
-      else pts.push(q.x, q.y, d.pressure(ce));
-    }
-    // Preview only: let the browser's own prediction lead the pen tip (iOS Safari 18.2+). Never stored.
-    const live0 = d.node.getAttr('nvStroke');
-    if (live0) {
-      const ahead: number[] = [];
-      if (d.pen !== 'highlighter' && ev.pointerType === 'pen' && ev.getPredictedEvents) {
-        const last = pts.length - 3;
-        let px = pts[last], py = pts[last + 1];
-        for (const pe of ev.getPredictedEvents().slice(0, 4)) {
-          const q = toLocal(pe.clientX, pe.clientY);
-          if (Math.hypot(q.x - px, q.y - py) > 24) break;   // ignore a jump the pen could not plausibly make in one frame
-          ahead.push(q.x, q.y, pts[last + 2]); px = q.x; py = q.y;
-        }
+      else {
+        const pe = coalesced.length && !coalescedHasPressure && ev.pressure > 0 ? { pointerType: ce.pointerType, pressure: ev.pressure } : ce;
+        pts.push(q.x, q.y, d.pressure(pe));
       }
-      d.node.setAttr('nvStroke', { ...live0, points: ahead.length ? pts.concat(ahead) : pts });
     }
-    d.node.getLayer()?.batchDraw();
+    // Points are stored immediately (above, cheap). The expensive part (outline + repaint) runs at most ONCE per animation
+    // frame, from the newest event, however many pointermoves arrive in between.
+    d.lastEv = ev;
+    if (d.raf) return;
+    d.raf = requestAnimationFrame(() => {
+      d.raf = 0;
+      if (drawing.current !== d) return;   // stroke already finished or cancelled
+      drawLive(d);
+    });
+  };
+  /** One repaint of the stroke being drawn: predicted lead (pen only, never the highlighter), then a single draw. */
+  const drawLive = (d: any) => {
+    const live0 = d.node.getAttr('nvStroke');
+    if (!live0) return;
+    const pts: number[] = d.points, ev: PointerEvent | undefined = d.lastEv;
+    const ahead: number[] = [];
+    if (ev && d.pen !== 'highlighter' && ev.pointerType === 'pen' && ev.getPredictedEvents) {
+      const box = wrap.current!.getBoundingClientRect();
+      const inv = layer.current!.getAbsoluteTransform().copy().invert();
+      const last = pts.length - 3;
+      let px = pts[last], py = pts[last + 1];
+      for (const pe of ev.getPredictedEvents().slice(0, 4)) {
+        const q = inv.point({ x: pe.clientX - box.left, y: pe.clientY - box.top });
+        if (Math.hypot(q.x - px, q.y - py) > 24) break;   // ignore a jump the pen could not plausibly make in one frame
+        ahead.push(q.x, q.y, pts[last + 2]); px = q.x; py = q.y;
+      }
+    }
+    d.node.setAttr('nvStroke', { ...live0, points: ahead.length ? pts.concat(ahead) : pts });
+    d.node.getLayer()?.draw();   // draw() now: we are already inside the frame, batchDraw would defer to yet another one
   };
   const penMoveRef = useRef(penMove);
   const onUpRef = useRef<(e?: Konva.KonvaEventObject<PointerEvent>) => void>(() => {});
@@ -578,10 +599,10 @@ export function InkCanvas(p: Props) {
         opacity: pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity,
         ...(d.rec ? { rec: d.rec } : {}),
       };
-      p.onCommit([...objects, stroke]);
+      p.onCommit((prev) => [...prev, stroke]);   // append to whatever is on the page NOW, not to this render's copy
     } else if (d.kind === 'eraser') {
-      const gone = erased.current;
-      if (gone.size) p.onCommit(objects.filter((o) => !gone.has(o.id)));
+      const gone = new Set(erased.current);
+      if (gone.size) p.onCommit((prev) => prev.filter((o) => !gone.has(o.id)));
       erased.current = new Set(); lastErase.current = null; setErasing(new Set());
     } else if (d.kind === 'lasso' || d.kind === 'select') {
       const l = layer.current!;
@@ -602,7 +623,7 @@ export function InkCanvas(p: Props) {
       p.onSelect(ids); setBand(null);
     } else if (d.kind === 'shape' && ghost) {
       const g = ghost as any; setGhost(null);
-      if (Math.abs(g.w) > 4 || Math.abs(g.h) > 4) { const id = nanoid(8); p.onCommit([...objects, { ...g, id }]); }
+      if (Math.abs(g.w) > 4 || Math.abs(g.h) > 4) { const id = nanoid(8); p.onCommit((prev) => [...prev, { ...g, id }]); }
     }
   };
   onUpRef.current = onUp;
@@ -610,11 +631,10 @@ export function InkCanvas(p: Props) {
   const commitNodes = (extra?: string) => {
     const l = layer.current!;
     const ids = new Set(selected); if (extra) ids.add(extra);
-    p.onCommit(objects.map((o) => {
-      if (!ids.has(o.id) || o.type === 'connector') return o;
-      const n = l.findOne('#' + o.id); if (!n) return o;
-      return { ...o, x: n.x(), y: n.y(), rotation: n.rotation(), scaleX: n.scaleX(), scaleY: n.scaleY() };
-    }));
+    // read the nodes' positions now (they live in Konva), then apply them to the page as it is when the commit lands
+    const moved = new Map<string, { x: number; y: number; rotation: number; scaleX: number; scaleY: number }>();
+    for (const id of ids) { const n = l.findOne('#' + id); if (n) moved.set(id, { x: n.x(), y: n.y(), rotation: n.rotation(), scaleX: n.scaleX(), scaleY: n.scaleY() }); }
+    p.onCommit((prev) => prev.map((o) => { const m = moved.get(o.id); return !m || o.type === 'connector' ? o : { ...o, ...m }; }));
   };
   const ct = useRef<any>();
   const scheduleCommit = (extra?: string) => { clearTimeout(ct.current); ct.current = setTimeout(() => commitNodes(extra), 0); };
@@ -627,7 +647,7 @@ export function InkCanvas(p: Props) {
       if (o.type === 'connector') return;
       if (!connFrom) { setConnFrom(o.id); p.onHint?.('Now tap the object to connect to'); }
       else if (connFrom !== o.id) {
-        p.onCommit([...objects, { id: nanoid(8), type: 'connector', x: 0, y: 0, from: connFrom, to: o.id, stroke: tools.shapeColor, size: Math.max(2, tools.shapeSize), arrow: true, curved: false } as ConnectorObj]);
+        p.onCommit((prev) => [...prev, { id: nanoid(8), type: 'connector', x: 0, y: 0, from: connFrom, to: o.id, stroke: tools.shapeColor, size: Math.max(2, tools.shapeSize), arrow: true, curved: false } as ConnectorObj]);
         setConnFrom(null); p.onHint?.('Connected. Tap another object to start a new connector');
       }
       return;
@@ -821,11 +841,11 @@ export function InkCanvas(p: Props) {
         const cur = editing!; setEditing(null);
         if (ed.type === 'table') {
           const cells = ed.cells.map((row: string[], r: number) => row.map((c: string, ci: number) => (r === cur.r && ci === cur.c ? val : c)));
-          p.onCommit(objects.map((o) => (o.id === ed.id ? { ...o, cells } as any : o)));
+          p.onCommit((prev) => prev.map((o) => (o.id === ed.id ? { ...o, cells } as any : o)));
         } else if (ed.type === 'shape') {
-          p.onCommit(objects.map((o) => (o.id === ed.id ? { ...o, label: val } as any : o)));
+          p.onCommit((prev) => prev.map((o) => (o.id === ed.id ? { ...o, label: val } as any : o)));
         } else if (!val.trim() && (ed.type === 'text')) removeIds([ed.id]);
-        else p.onCommit(objects.map((o) => (o.id === ed.id ? { ...o, text: val } as any : o)));
+        else p.onCommit((prev) => prev.map((o) => (o.id === ed.id ? { ...o, text: val } as any : o)));
       }} />}
     </div>
   );

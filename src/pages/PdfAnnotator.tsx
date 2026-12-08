@@ -13,7 +13,7 @@ import { atLeast } from '@/lib/access';
 import { openPdf, renderPdfPage, exportAnnotatedPdf, pageText, searchPdf, PDFDoc, TextItemBox } from '@/lib/pdf';
 import { InkCanvas, DEFAULT_TOOLS, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
-import { selectionOps, storeImage, useHistory, useSaver } from '@/canvas/useInk';
+import { applyUpdate, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 import { pageDims } from '@/canvas/paper';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -67,7 +67,9 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
   const { row: doc0, loading } = useRow<DocumentRow>('documents', id);
   const [pdf, setPdf] = useState<PDFDoc | null>(null);
   const [orig, setOrig] = useState<ArrayBuffer | null>(null);
-  const [ann, setAnn] = useState<Annotation | null>(null);
+  const [ann, setAnnState] = useState<Annotation | null>(null);
+  const annRef = useRef<Annotation | null>(null);
+  const setAnn = useCallback((a: Annotation | null) => { annRef.current = a; setAnnState(a); }, []);
   const [dims, setDims] = useState<Record<string, { w: number; h: number }>>({});
   const [bg, setBg] = useState<Record<string, HTMLCanvasElement>>({});
   const [text, setText] = useState<Record<string, TextItemBox[]>>({});
@@ -161,11 +163,18 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
   useEffect(() => { if (view === 'page' && !userZoom.current) setZoomRaw(fitZoom()); }, [active, dim.w, dim.h]);
 
   const persist = useCallback((a: Annotation) => saver.schedule('ann', () => db.update('annotations', a.id, { pages: a.pages, updated_at: now() }, true)), [saver]);
-  const setPages = (pages: AnnotationPage[]) => { if (!ann) return; const a = { ...ann, pages }; setAnn(a); persist(a); };
-  const setObjects = (objs: CanvasObject[], record = true) => { if (!ann || !page) return; if (record) hist.push(page.key, page.objects); setPages(ann.pages.map((p, i) => (i === active ? { ...p, objects: objs } : p))); };
-  const undo = () => { if (page) { const v = hist.undo(page.key, page.objects); if (v) setObjects(v, false); } };
-  const redo = () => { if (page) { const v = hist.redo(page.key, page.objects); if (v) setObjects(v, false); } };
-  const ops = page ? selectionOps(page.objects, selected) : null;
+  const setPages = (pages: AnnotationPage[]) => { const cur = annRef.current; if (!cur) return; const a = { ...cur, pages }; setAnn(a); persist(a); };
+  // always builds on the newest annotation (annRef), never on the render's copy, so quick successive strokes can't drop each other
+  const setObjects = (u: ObjUpdate, record = true) => {
+    const cur = annRef.current; if (!cur) return;
+    const pg = cur.pages[active]; if (!pg) return;
+    const objs = applyUpdate(u, pg.objects);
+    if (objs === pg.objects) return;
+    if (record) hist.push(pg.key, pg.objects);
+    setPages(cur.pages.map((p, i) => (i === active ? { ...p, objects: objs } : p)));
+  };
+  const undo = () => { const pg = annRef.current?.pages[active]; if (pg) { const v = hist.undo(pg.key, pg.objects); if (v) setObjects(v, false); } };
+  const redo = () => { const pg = annRef.current?.pages[active]; if (pg) { const v = hist.redo(pg.key, pg.objects); if (v) setObjects(v, false); } };
   useKeyShortcuts({ 'mod+z': undo, 'mod+shift+z': redo, escape: () => { setSelected([]); setTextMode(null); return false; } }, [ann, page]);
 
   // text highlight / underline from a selection on the text layer
@@ -178,7 +187,7 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
         ? { id: nanoid(8), type: 'shape', shape: 'rect', x, y, w, h: hh, stroke: 'transparent', fill: hlColor, size: 0, opacity: 0.45 }
         : { id: nanoid(8), type: 'shape', shape: 'line', x, y: y + hh - 1, w, h: 0, stroke: '#D04C4C', fill: null, size: 2 };
     });
-    setObjects([...page.objects, ...objs]);
+    setObjects((prev) => [...prev, ...objs]);
   };
 
   // tapping a page in the panel opens it full screen with the pen ready
@@ -283,9 +292,9 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
       {view === 'page' && <div className="px-3 pb-2 sm:px-4">
         <Toolbar tools={tools} setTools={(t) => { setTools(t); setTextMode(null); }} canUndo={!!page && hist.canUndo(page.key)} canRedo={!!page && hist.canRedo(page.key)} onUndo={undo} onRedo={redo}
           zoom={zoom} setZoom={setZoom} selection={selObjs}
-          onImage={async (f) => { const r = await storeImage(`${app.user.id}/${uid()}`, f); setObjects([...(page?.objects || []), { id: nanoid(8), type: 'image', x: 80, y: 80, w: r.w, h: r.h, src: r.src }]); }}
-          onPatch={(fn) => ops && setObjects(ops.patch(fn))} onDelete={() => { if (ops) { setObjects(ops.remove()); setSelected([]); } }}
-          onDuplicate={() => { if (ops) { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); } }} onOrder={(f) => ops && setObjects(ops.order(f))}
+          onImage={async (f) => { const r = await storeImage(`${app.user.id}/${uid()}`, f); setObjects((prev) => [...prev, { id: nanoid(8), type: 'image', x: 80, y: 80, w: r.w, h: r.h, src: r.src }]); }}
+          onPatch={(fn) => setObjects((prev) => selectionOps(prev, selected).patch(fn))} onDelete={() => { setObjects((prev) => selectionOps(prev, selected).remove()); setSelected([]); }}
+          onDuplicate={() => { let ids: string[] = []; setObjects((prev) => { const r = selectionOps(prev, selected).duplicate(); ids = r.ids; return r.objects; }); setSelected(ids); }} onOrder={(f) => setObjects((prev) => selectionOps(prev, selected).order(f))}
           extra={
             <div className="flex shrink-0 items-center gap-1 border-l border-white/20 pl-2">
               <Tooltip content="Highlight text (select words)"><button aria-label="Highlight text" aria-pressed={textMode === 'highlight'} onClick={() => setTextMode(textMode === 'highlight' ? null : 'highlight')} className={cn('flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium', textMode === 'highlight' ? 'bg-[#B9A5E8] text-charcoal' : 'text-white/80 hover:bg-white/10')}><Highlighter className="size-4" /> <span className="hidden lg:inline">Highlight text</span></button></Tooltip>
@@ -394,8 +403,8 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
       )}
       <MathDialog open={!!mathAt} initial={mathAt?.obj?.latex} onClose={() => setMathAt(null)} onSave={(latex) => {
         if (!page || !mathAt) return; const fs = mathAt.obj?.fontSize || 20; const { w, h } = measureMath(latex, fs);
-        if (mathAt.obj) setObjects(page.objects.map((o) => (o.id === mathAt.obj.id ? { ...o, latex, w, h } as any : o)));
-        else setObjects([...page.objects, { id: nanoid(8), type: 'math', latex, fontSize: fs, color: '#2F2B45', w, h, x: mathAt.at?.x || 80, y: mathAt.at?.y || 80 }]);
+        if (mathAt.obj) setObjects((prev) => prev.map((o) => (o.id === mathAt.obj.id ? { ...o, latex, w, h } as any : o)));
+        else setObjects((prev) => [...prev, { id: nanoid(8), type: 'math', latex, fontSize: fs, color: '#2F2B45', w, h, x: mathAt.at?.x || 80, y: mathAt.at?.y || 80 }]);
         setMathAt(null);
       }} />
       {access === 'owner' && <ShareDialog open={share} onOpenChange={setShare} type="document" id={doc.id} name={doc.name} />}

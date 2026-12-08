@@ -15,7 +15,7 @@ import { InkCanvas, DEFAULT_TOOLS, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
 import { pageDims, TEMPLATE_GROUPS, templateLabel } from '@/canvas/paper';
 import { renderPage } from '@/canvas/render';
-import { addMindNode, selectionOps, storeImage, useHistory, useSaver } from '@/canvas/useInk';
+import { addMindNode, applyUpdate, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 import { measureMath } from '@/canvas/math';
 import { customTemplateImage } from '@/canvas/templates';
 import { addPage, duplicateNotebook, reposition } from '@/lib/actions';
@@ -48,11 +48,13 @@ function Thumb({ page, active, index, img, onClick, draggable, onDragStart, onDr
   const d = pageDims(page.paper_size, page.orientation);
   useEffect(() => {
     let t: any, dead = false;
-    // redrawing the thumbnail is heavy, so wait until the pen has been up for a moment instead of doing it right after every stroke
-    const go = () => { if (dead) return; if (!inkIdle(900)) { t = setTimeout(go, 400); return; } renderPage({ template: page.template, objects: page.objects, w: d.w, h: d.h, scale: 0.18, customImage: img }).then((c) => { if (!dead) setSrc(c.toDataURL('image/jpeg', 0.7)); }); };
-    t = setTimeout(go, 300);
+    // Redrawing the thumbnail is heavy and runs on the same thread as the pen. For the page being written on, wait until the pen
+    // has been up for 5s+ (so it never fires mid-sentence); a page that has just been left (page switch) refreshes after a short pause.
+    const quiet = active ? 5000 : 900;
+    const go = () => { if (dead) return; if (!inkIdle(quiet)) { t = setTimeout(go, 1000); return; } renderPage({ template: page.template, objects: page.objects, w: d.w, h: d.h, scale: 0.18, customImage: img }).then((c) => { if (!dead) setSrc(c.toDataURL('image/jpeg', 0.7)); }); };
+    t = setTimeout(go, active ? 2500 : 300);
     return () => { dead = true; clearTimeout(t); };
-  }, [page.objects, page.template, page.orientation, page.paper_size, img]);
+  }, [page.objects, page.template, page.orientation, page.paper_size, img, active]);
   return (
     <button onClick={onClick} draggable={draggable} onDragStart={onDragStart} onDragOver={(e) => e.preventDefault()} onDrop={onDrop} aria-label={`Page ${index + 1}`} aria-current={active}
       className={cn('block w-full rounded-xl p-1.5 transition', active ? 'bg-secondary ring-2 ring-lavender-deep' : 'hover:bg-muted')}>
@@ -69,7 +71,12 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
   const nav = useNavigate();
   const app = useApp();
   const { row: nb, loading } = useRow<Notebook>('notebooks', id);
-  const [pages, setPages] = useState<NotebookPage[] | null>(null);
+  const [pages, setPagesState] = useState<NotebookPage[] | null>(null);
+  // `pagesRef` always holds the newest pages, even before React has re-rendered. Every write goes through setPages so the ref
+  // and the state never disagree; commits derive from the ref, never from a closed-over render snapshot (that is what let a
+  // quick second stroke be built from the page as it was BEFORE the first stroke and silently wipe it).
+  const pagesRef = useRef<NotebookPage[] | null>(null);
+  const setPages = useCallback((next: NotebookPage[] | null) => { pagesRef.current = next; setPagesState(next); }, []);
   const [active, setActive] = useState(0);
   const [tools, setTools] = useLocalState<ToolState>('nv-tools', DEFAULT_TOOLS);
   usePencilActions(tools, setTools);
@@ -110,7 +117,8 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
       // put back any writing that could not be saved last time (e.g. the connection dropped)
       const merged = await Promise.all(ps.map(async (p) => {
         const d = await loadDraft(p.id);
-        if (d && d.at > Date.parse(p.updated_at || '') + 1000) { recovered.current.push(p.id); return { ...p, ...d.patch }; }
+        // drafts and saves share one stamp (see persist), so a draft is newer only if it is strictly later than what the server holds
+        if (d && d.at > Date.parse(p.updated_at || '')) { recovered.current.push(p.id); return { ...p, ...d.patch }; }
         if (d) clearDraft(p.id);
         return p;
       }));
@@ -125,26 +133,40 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
   }, [thumbs, panel, present, !!pages, dims.w]);
 
   const persist = useCallback((pg: NotebookPage) => {
+    // `stamp` is when this writing was produced. It is stored as both the draft's time and the page's updated_at, so recovery can
+    // tell exactly whether the server copy is older than the draft (see the load effect).
+    const stamp = Date.now();
+    const patch = { objects: pg.objects, audio: pg.audio, template: pg.template, paper_size: pg.paper_size, orientation: pg.orientation };
     // keep a copy on this device the moment something is written, so a crash, reload or dropped connection never loses ink
-    saveDraft(pg.id, { objects: pg.objects, audio: pg.audio, template: pg.template, paper_size: pg.paper_size, orientation: pg.orientation });
-    saver.schedule(pg.id, async () => {
-      const patch = { objects: pg.objects, audio: pg.audio, template: pg.template, paper_size: pg.paper_size, orientation: pg.orientation };
+    saveDraft(pg.id, patch, stamp);
+    saver.schedule(pg.id, async (isLatest) => {
       try {
-        await db.update('notebook_pages', pg.id, { ...patch, updated_at: now() }, true);
+        await db.update('notebook_pages', pg.id, { ...patch, updated_at: new Date(stamp).toISOString() }, true);
         await db.update('notebooks', pg.notebook_id, { updated_at: now() }, true);
-        clearDraft(pg.id);
-      } catch (e) { await saveDraft(pg.id, patch); throw e; }   // keep a copy on this device, then let the saver retry
+        // only discard the local copy if nothing newer has been written since: a newer draft is the only thing that can recover it
+        if (isLatest()) clearDraft(pg.id);
+      } catch (e) { if (isLatest()) await saveDraft(pg.id, patch, stamp); throw e; }   // keep a copy on this device (never an older one over a newer one), then let the saver retry
     });
     if (!logged.current && nb) { logged.current = true; app.log('edited', 'notebook', nb.id, nb.title); }
   }, [saver, nb]);
 
-  const setObjects = useCallback((objs: CanvasObject[], record = true) => {
-    if (!pages || !page) return;
-    if (record) hist.push(page.id, page.objects);
-    const next = { ...page, objects: objs };
-    setPages(pages.map((p, i) => (i === active ? next : p)));
+  /**
+   * Change the objects on a page. `u` may be a function of the page's CURRENT objects (preferred: the canvas sends "add this
+   * stroke"). `pageId` pins the change to the page the canvas belongs to; it defaults to the page being viewed.
+   */
+  const setObjects = useCallback((u: ObjUpdate, record = true, pageId?: string) => {
+    const cur = pagesRef.current;
+    if (!cur) return;
+    const i = pageId ? cur.findIndex((p) => p.id === pageId) : active;
+    const pg = cur[i];
+    if (!pg) return;
+    const objs = applyUpdate(u, pg.objects);
+    if (objs === pg.objects) return;
+    if (record) hist.push(pg.id, pg.objects);   // history reads the same current objects the change is built from
+    const next = { ...pg, objects: objs };
+    setPages(cur.map((p, j) => (j === i ? next : p)));
     persist(next);
-  }, [pages, page, active, persist]);
+  }, [active, persist, setPages]);
   useEffect(() => {
     if (!pages || !recovered.current.length) return;
     const ids = recovered.current; recovered.current = [];
@@ -152,44 +174,50 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
     app.toast('Restored writing that hadn’t finished saving');
   }, [pages, persist]);
   const patchPage = (patch: Partial<NotebookPage>, all = false) => {
-    if (!pages || !page) return;
-    const next = pages.map((p, i) => (all || i === active ? { ...p, ...patch } : p));
+    const cur = pagesRef.current;
+    if (!cur || !cur[active]) return;
+    const next = cur.map((p, i) => (all || i === active ? { ...p, ...patch } : p));
     setPages(next); next.forEach((p, i) => (all || i === active) && persist(p));
   };
-  const undo = () => { if (page) { const v = hist.undo(page.id, page.objects); if (v) { setObjects(v, false); setSelected([]); } } };
-  const redo = () => { if (page) { const v = hist.redo(page.id, page.objects); if (v) { setObjects(v, false); setSelected([]); } } };
-  const ops = page ? selectionOps(page.objects, selected) : null;
-  const addChild = (sibling: boolean): boolean => { if (!page || selected.length !== 1) return false; const r = addMindNode(page.objects, selected[0], sibling); if (!r) return false; setObjects(r.objects); setSelected([r.id]); return true; };
+  // undo / redo read the page as it is right now (not as of the last render), so they stay correct right after a quick stroke
+  const curObjects = () => pagesRef.current?.[active]?.objects ?? [];
+  const undo = () => { const cur = pagesRef.current?.[active]; if (cur) { const v = hist.undo(cur.id, cur.objects); if (v) { setObjects(v, false, cur.id); setSelected([]); } } };
+  const redo = () => { const cur = pagesRef.current?.[active]; if (cur) { const v = hist.redo(cur.id, cur.objects); if (v) { setObjects(v, false, cur.id); setSelected([]); } } };
+  const ops = page ? selectionOps(page.objects, selected) : null;   // only for "is anything selected / enabled" checks; edits below derive from the current objects
+  const addChild = (sibling: boolean): boolean => { if (!page || selected.length !== 1) return false; const r = addMindNode(curObjects(), selected[0], sibling); if (!r) return false; setObjects(r.objects); setSelected([r.id]); return true; };
+  const duplicateSelection = () => { const r = selectionOps(curObjects(), selected).duplicate(); setObjects(r.objects); setSelected(r.ids); };
 
   useKeyShortcuts({
     'mod+z': undo, 'mod+shift+z': redo, 'mod+y': redo,
     p: () => setTools({ ...tools, tool: 'pen', pen: 'ballpoint' }), e: () => setTools({ ...tools, tool: 'eraser' }), v: () => setTools({ ...tools, tool: 'select' }),
     t: () => setTools({ ...tools, tool: 'text' }), l: () => setTools({ ...tools, tool: 'lasso' }), h: () => setTools({ ...tools, tool: 'hand' }),
-    'mod+d': () => { if (ops && selected.length) { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); } },
+    'mod+d': () => { if (ops && selected.length) duplicateSelection(); },
     tab: () => addChild(false), enter: () => addChild(true),
     escape: () => { setSelected([]); if (present) exitPresent(); return false; },
     arrowright: () => { if (selected.length || !pages) return false; setActive((a) => Math.min(pages.length - 1, a + 1)); },
     arrowleft: () => { if (selected.length) return false; setActive((a) => Math.max(0, a - 1)); },
   }, [page, selected, present, pages, tools]);
 
-  // page management
-  const add = async (template?: TemplateId) => { if (!pages || !nb) return; const list = await addPage(nb, active, pages, template ? { template } : undefined); setPages(list); setActive(active + 1); };
+  // page management. These await the database, so by the time they finish the pen may have written more: carry the newest
+  // objects / audio over instead of putting the pre-await copy back.
+  const keepFresh = (list: NotebookPage[]) => list.map((p) => { const c = pagesRef.current?.find((x) => x.id === p.id); return c ? { ...p, objects: c.objects, audio: c.audio } : p; });
+  const add = async (template?: TemplateId) => { if (!pages || !nb) return; const list = keepFresh(await addPage(nb, active, pages, template ? { template } : undefined)); setPages(list); setActive(active + 1); };
   const duplicatePage = async () => {
     if (!pages || !page) return;
     const pg = await db.insert<NotebookPage>('notebook_pages', { notebook_id: page.notebook_id, position: active + 1, template: page.template, paper_size: page.paper_size, orientation: page.orientation, objects: page.objects.map((o) => ({ ...o })), audio: [], updated_at: now() });
-    const list = [...pages]; list.splice(active + 1, 0, pg); await reposition(list); setPages(list.map((p, i) => ({ ...p, position: i }))); setActive(active + 1);
+    const list = [...pages]; list.splice(active + 1, 0, pg); await reposition(list); setPages(keepFresh(list).map((p, i) => ({ ...p, position: i }))); setActive(active + 1);
   };
   const deletePage = async () => {
     if (!pages || !page) return;
     if (pages.length === 1) return app.toast('A notebook needs at least one page', 'info');
     if (page.objects.length && !(await ask.confirm('Delete this page?', 'Everything on this page will be removed.'))) return;
     await db.remove('notebook_pages', page.id);
-    const list = pages.filter((p) => p.id !== page.id); await reposition(list); setPages(list.map((p, i) => ({ ...p, position: i }))); setActive(Math.max(0, active - 1));
+    const list = pages.filter((p) => p.id !== page.id); await reposition(list); setPages(keepFresh(list).map((p, i) => ({ ...p, position: i }))); setActive(Math.max(0, active - 1));
   };
   const move = async (from: number, to: number) => {
     if (!pages || to < 0 || to >= pages.length || from === to) return;
     const list = [...pages]; const [m] = list.splice(from, 1); list.splice(to, 0, m);
-    await reposition(list); setPages(list.map((p, i) => ({ ...p, position: i }))); setActive(to);
+    await reposition(list); setPages(keepFresh(list).map((p, i) => ({ ...p, position: i }))); setActive(to);
   };
   const dragFrom = useRef<number | null>(null);
 
@@ -199,7 +227,7 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
     try {
       const r = await storeImage(`${nb.owner_id}/${nb.id}`, f);
       const c = centre();
-      setObjects([...page.objects, { id: nanoid(8), type: 'image', x: c.x - r.w / 2, y: c.y - r.h / 2, w: r.w, h: r.h, src: r.src }]);
+      setObjects((prev) => [...prev, { id: nanoid(8), type: 'image', x: c.x - r.w / 2, y: c.y - r.h / 2, w: r.w, h: r.h, src: r.src }]);
       setTools({ ...tools, tool: 'select' });
     } catch (e: any) { app.toast(e.message || 'Image upload failed', 'err'); }
   };
@@ -207,8 +235,8 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
     if (!page || !mathAt) return;
     const fontSize = mathAt.obj?.fontSize || 22, color = mathAt.obj?.color || tools.textColor;
     const { w, h } = measureMath(latex, fontSize);
-    if (mathAt.obj) setObjects(page.objects.map((o) => (o.id === mathAt.obj!.id ? { ...o, latex, w, h } as MathObj : o)));
-    else { const at = mathAt.at || centre(); setObjects([...page.objects, { id: nanoid(8), type: 'math', latex, fontSize, color, w, h, x: at.x, y: at.y - h / 2 }]); }
+    if (mathAt.obj) setObjects((prev) => prev.map((o) => (o.id === mathAt.obj!.id ? { ...o, latex, w, h } as MathObj : o)));
+    else { const at = mathAt.at || centre(); setObjects((prev) => [...prev, { id: nanoid(8), type: 'math', latex, fontSize, color, w, h, x: at.x, y: at.y - h / 2 }]); }
     setMathAt(null);
   };
   const onAudio = async (blob: Blob, secs: number) => {
@@ -218,8 +246,9 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
     const clip: AudioClip = { id: cid, storage_path: path, label: `Recording ${(page.audio?.length || 0) + 1}`, duration: secs, created_at: now() };
     recRef.current = null; setRecording(false);
     // attach to the current page and to every page that has writing made during this recording
-    const next = (pages || []).map((p, i) => (i === active || p.objects.some((o: any) => o.rec?.clip === cid)) ? { ...p, audio: [...(p.audio || []), { ...clip, label: `Recording ${(p.audio?.length || 0) + 1}` }] } : p);
-    setPages(next); next.forEach((p, i) => { if (p !== (pages || [])[i]) persist(p); });
+    const before = pagesRef.current || [];   // the upload above took time: start from the pages as they are now, not as they were when it began
+    const next = before.map((p, i) => (i === active || p.objects.some((o: any) => o.rec?.clip === cid)) ? { ...p, audio: [...(p.audio || []), { ...clip, label: `Recording ${(p.audio?.length || 0) + 1}` }] } : p);
+    setPages(next); next.forEach((p, i) => { if (p !== before[i]) persist(p); });
     app.toast('Lesson recording saved — tap “Tap writing to jump” to replay it');
   };
   const onAudioRef = useRef(onAudio); onAudioRef.current = onAudio;
@@ -311,8 +340,8 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
         <div className="px-3 pb-2 sm:px-4">
           <Toolbar tools={tools} setTools={setTools} canUndo={!!page && hist.canUndo(page.id)} canRedo={!!page && hist.canRedo(page.id)} onUndo={undo} onRedo={redo}
             zoom={zoom} setZoom={setZoom} onImage={onImage} onAudio={() => setPanel('audio')} selection={selObjs} hint={hint}
-            onPatch={(fn) => ops && setObjects(ops.patch(fn))} onDelete={() => { if (ops) { setObjects(ops.remove()); setSelected([]); } }}
-            onDuplicate={() => { if (ops) { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); } }} onOrder={(f) => ops && setObjects(ops.order(f))} onAddChild={addChild}
+            onPatch={(fn) => ops && setObjects((prev) => selectionOps(prev, selected).patch(fn))} onDelete={() => { if (ops) { setObjects((prev) => selectionOps(prev, selected).remove()); setSelected([]); } }}
+            onDuplicate={() => { if (ops) duplicateSelection(); }} onOrder={(f) => ops && setObjects((prev) => selectionOps(prev, selected).order(f))} onAddChild={addChild}
             extra={<button onClick={() => setSetup(true)} className="hidden h-9 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-xs hover:bg-white/10 lg:flex"><LayoutTemplate className="size-4" /> {templateLabel(page?.template || 'blank')} · {page?.paper_size} {page?.orientation === 'landscape' ? '↔' : '↕'}</button>} />
         </div>
       )}
@@ -355,7 +384,7 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
             <div className="flex min-w-fit justify-center p-4">
               {page && (
                 <div className="overflow-hidden rounded-md shadow-lift ring-1 ring-black/5">
-                  <InkCanvas key={page.id} width={dims.w} height={dims.h} zoom={zoom} onZoom={setZoom} objects={page.objects} onCommit={(o) => setObjects(o)}
+                  <InkCanvas key={page.id} width={dims.w} height={dims.h} zoom={zoom} onZoom={setZoom} objects={page.objects} onCommit={(o) => setObjects(o, true, page.id)}
                     selected={selected} onSelect={setSelected} tools={tools} readOnly={!editable} pencilOnly={!!app.user.settings?.pencil_only} onUndo={undo} onRedo={redo} tapUndo={app.user.settings?.tap_undo === true}
                     background={{ kind: 'template', template: page.template, customImage: bgImg }} onHint={setHint}
                     onRequestMath={(at, existing) => setMathAt({ at, obj: existing as MathObj })}

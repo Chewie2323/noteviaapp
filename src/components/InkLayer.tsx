@@ -5,7 +5,7 @@ import { useLocalState } from '@/lib/hooks';
 import type { Annotation, AnnotationPage, CanvasObject } from '@/lib/types';
 import { DEFAULT_TOOLS, InkCanvas, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
-import { selectionOps, useHistory, useSaver } from '@/canvas/useInk';
+import { applyUpdate, selectionOps, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 
 const KEY = 'ink';
 const blankPage = (): AnnotationPage => ({ key: KEY, source: 'blank', rotation: 0, objects: [] });
@@ -13,7 +13,9 @@ const blankPage = (): AnnotationPage => ({ key: KEY, source: 'blank', rotation: 
 /** The user's private handwriting layer for any document (Word, slides, sheets, images, text, Notevia pages). */
 export function useDocInk(docId: string | undefined) {
   const app = useApp();
-  const [ann, setAnn] = useState<Annotation | null>(null);
+  const [ann, setAnnState] = useState<Annotation | null>(null);
+  const annRef = useRef<Annotation | null>(null);
+  const setAnn = useCallback((a: Annotation | null) => { annRef.current = a; setAnnState(a); }, []);
   const [selected, setSelected] = useState<string[]>([]);
   const hist = useHistory();
   const saver = useSaver();
@@ -33,24 +35,27 @@ export function useDocInk(docId: string | undefined) {
   }, [docId, app.user.id]);
 
   const objects: CanvasObject[] = ann?.pages[0]?.objects ?? [];
-  const setObjects = useCallback((objs: CanvasObject[], record = true) => {
-    if (!ann) return;
-    if (record) hist.push(KEY, ann.pages[0].objects);
-    const next = { ...ann, pages: [{ ...ann.pages[0], objects: objs }, ...ann.pages.slice(1)] };
+  const setObjects = useCallback((u: ObjUpdate, record = true) => {
+    const cur = annRef.current;
+    if (!cur) return;
+    const before = cur.pages[0].objects;
+    const objs = applyUpdate(u, before);
+    if (objs === before) return;
+    if (record) hist.push(KEY, before);
+    const next = { ...cur, pages: [{ ...cur.pages[0], objects: objs }, ...cur.pages.slice(1)] };
     setAnn(next);
     saver.schedule('ink', () => db.update('annotations', next.id, { pages: next.pages, updated_at: now() }, true));
-  }, [ann, hist, saver]);
-  const undo = () => { const v = hist.undo(KEY, objects); if (v) setObjects(v, false); };
-  const redo = () => { const v = hist.redo(KEY, objects); if (v) setObjects(v, false); };
-  const ops = selectionOps(objects, selected);
+  }, [hist, saver, setAnn]);
+  const undo = () => { const cur = annRef.current?.pages[0].objects ?? []; const v = hist.undo(KEY, cur); if (v) setObjects(v, false); };
+  const redo = () => { const cur = annRef.current?.pages[0].objects ?? []; const v = hist.redo(KEY, cur); if (v) setObjects(v, false); };
   return {
     ready: !!ann, objects, setObjects, undo, redo, tools, setTools, selected, setSelected, saver,
     canUndo: hist.canUndo(KEY), canRedo: hist.canRedo(KEY),
     toolbar: (
       <Toolbar tools={tools} setTools={setTools} canUndo={hist.canUndo(KEY)} canRedo={hist.canRedo(KEY)} onUndo={undo} onRedo={redo}
         selection={objects.filter((o) => selected.includes(o.id))}
-        onPatch={(fn) => setObjects(ops.patch(fn))} onDelete={() => { setObjects(ops.remove()); setSelected([]); }}
-        onDuplicate={() => { const r = ops.duplicate(); setObjects(r.objects); setSelected(r.ids); }} onOrder={(f) => setObjects(ops.order(f))} />
+        onPatch={(fn) => setObjects((prev) => selectionOps(prev, selected).patch(fn))} onDelete={() => { setObjects((prev) => selectionOps(prev, selected).remove()); setSelected([]); }}
+        onDuplicate={() => { let ids: string[] = []; setObjects((prev) => { const r = selectionOps(prev, selected).duplicate(); ids = r.ids; return r.objects; }); setSelected(ids); }} onOrder={(f) => setObjects((prev) => selectionOps(prev, selected).order(f))} />
     ),
   };
 }
