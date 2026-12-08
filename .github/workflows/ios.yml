@@ -1,0 +1,139 @@
+name: iOS build
+# Works today with NO Apple account (unsigned build = proves the iOS app compiles).
+# Add the Apple secrets listed at the bottom later and the same workflow signs + uploads to TestFlight.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['ios-*']
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      IOS_CERT_P12_BASE64: ${{ secrets.IOS_CERT_P12_BASE64 }}
+      IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+      IOS_PROFILE_BASE64: ${{ secrets.IOS_PROFILE_BASE64 }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # build number = commit count
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+
+      - name: Stamp version + build number
+        run: node scripts/set-native-version.mjs
+
+      - name: Build web bundle and sync into the iOS project
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_GOOGLE_AUTH: 'true'
+        run: npm run build && npx cap sync ios
+
+      - name: Show available Xcode / schemes
+        run: |
+          xcodebuild -version
+          xcodebuild -project ios/App/App.xcodeproj -list
+
+      # ---------- No Apple account needed ----------
+      - name: Unsigned build for iOS Simulator
+        run: |
+          xcodebuild build \
+            -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/sim CODE_SIGNING_ALLOWED=NO
+          cd build/sim/Build/Products/Debug-iphonesimulator && zip -qr "$GITHUB_WORKSPACE/Notevia-simulator.zip" App.app
+
+      - name: Unsigned device build (compile check + re-signable .ipa)
+        run: |
+          xcodebuild build \
+            -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dev CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          mkdir -p Payload && cp -R build/dev/Build/Products/Release-iphoneos/App.app Payload/
+          zip -qr Notevia-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notevia-ios-unsigned
+          path: |
+            Notevia-simulator.zip
+            Notevia-unsigned.ipa
+
+      # ---------- Runs only once the Apple secrets exist ----------
+      - name: Check for Apple signing secrets
+        id: apple
+        run: |
+          if [ -n "$APPLE_TEAM_ID" ] && [ -n "$IOS_CERT_P12_BASE64" ] && [ -n "$IOS_PROFILE_BASE64" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8_BASE64" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple secrets not set yet - skipping signed TestFlight build (unsigned build above is the result)."
+          fi
+
+      - name: Install certificate + provisioning profile
+        if: steps.apple.outputs.ready == 'true'
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"; KCPASS="$(uuidgen)"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          echo "$IOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPASS" "$KC"
+          security list-keychains -d user -s "$KC" login.keychain
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$IOS_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/app.mobileprovision")")
+          PNAME=$(/usr/libexec/PlistBuddy -c 'Print Name' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/app.mobileprovision")")
+          cp "$RUNNER_TEMP/app.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/$UUID.mobileprovision
+          echo "PROFILE_NAME=$PNAME" >> "$GITHUB_ENV"
+
+      - name: Archive + export signed .ipa
+        if: steps.apple.outputs.ready == 'true'
+        run: |
+          xcodebuild archive \
+            -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_IDENTITY="Apple Distribution" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key><dict><key>app.notevia.mobile</key><string>$PROFILE_NAME</string></dict>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export"
+          cp "$RUNNER_TEMP"/export/*.ipa "$GITHUB_WORKSPACE/Notevia-signed.ipa"
+
+      - name: Upload to TestFlight
+        if: steps.apple.outputs.ready == 'true'
+        run: |
+          mkdir -p ~/private_keys
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          xcrun altool --upload-app --type ios --file Notevia-signed.ipa \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.apple.outputs.ready == 'true'
+        with:
+          name: notevia-ios-signed
+          path: Notevia-signed.ipa
+
+# Repo secrets for the signed/TestFlight part (Settings > Secrets and variables > Actions):
+#   APPLE_TEAM_ID        10-char team id from developer.apple.com > Membership
+#   IOS_CERT_P12_BASE64  Apple Distribution certificate exported as .p12, base64-encoded
+#   IOS_CERT_PASSWORD    password you set when exporting the .p12
+#   IOS_PROFILE_BASE64   App Store provisioning profile for app.notevia.mobile, base64-encoded
+#   ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8_BASE64   App Store Connect API key (Users and Access > Integrations)
+# (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are already used by the Android workflow.)
