@@ -321,7 +321,8 @@ export function InkCanvas(p: Props) {
       if (ev.pointerType === 'pen') { try { wrap.current?.setPointerCapture(ev.pointerId); } catch { /* pointer already gone */ } }
       p.live?.begin({ id: d.id, pen, color, size, opacity, gain: cap.gain }, d);
     } else if (t === 'eraser') {
-      drawing.current = { kind: 'eraser' }; erased.current = new Set(); lastErase.current = null; eraseAt(pt.x, pt.y);
+      // pointerId lets the native window listener below finish this erase even if Konva never reports the pen lifting
+      drawing.current = { kind: 'eraser', pointerId: ev.pointerId }; erased.current = new Set(); lastErase.current = null; eraseAt(pt.x, pt.y);
     } else if (t === 'lasso' || (t === 'select' && !onObject)) {
       if (onObject && t === 'lasso') return;
       if (e.target.getParent()?.className === 'Transformer') return;
@@ -463,8 +464,10 @@ export function InkCanvas(p: Props) {
     // it stayed on screen as a preview, then vanished when the next stroke began (and Undo stayed greyed out).
     const end = (ev: PointerEvent) => {
       const d = drawing.current;
-      if (!d || d.kind !== 'pen' || ev.pointerId !== d.pointerId) return;
-      if (ev.type === 'pointerup') penMoveRef.current(ev);   // the last position before the pen lifted is part of the stroke
+      // The eraser needs this too: strokes under it are only faded until the pointer lifts. With every object non-listening
+      // (eraser tool), Konva has no shape to forward pointerup / pointercancel through, so a lost "up" left strokes stuck at 15%.
+      if (!d || (d.kind !== 'pen' && d.kind !== 'eraser') || ev.pointerId !== d.pointerId) return;
+      if (ev.type === 'pointerup' && d.kind === 'pen') penMoveRef.current(ev);   // the last position before the pen lifted is part of the stroke
       onUpRef.current({ evt: ev } as any);
     };
     window.addEventListener('pointerup', end, true);
@@ -572,7 +575,11 @@ export function InkCanvas(p: Props) {
     }
     if (d.kind === 'pen') { penMoveRef.current(ev); return; }   // normally handled by the fast path below, never reaches here
     const pt = pos();
-    if (d.kind === 'eraser') eraseAt(pt.x, pt.y);
+    if (d.kind === 'eraser') {
+      // a pen that is hovering again (nothing pressed) has lifted, even if its "up" never arrived: finish the erase now
+      if (ev.pointerType === 'pen' && ev.buttons === 0) { onUp(e); return; }
+      eraseAt(pt.x, pt.y);
+    }
     else if (d.kind === 'lasso') { d.points.push(pt.x, pt.y); setBand([...d.points]); }
     else if (d.kind === 'select') setBand([d.start.x, d.start.y, pt.x, pt.y]);
     else if (d.kind === 'shape' && ghost) {
