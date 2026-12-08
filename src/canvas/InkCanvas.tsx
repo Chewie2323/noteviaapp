@@ -467,7 +467,7 @@ export function InkCanvas(p: Props) {
       // The eraser needs this too: strokes under it are only faded until the pointer lifts. With every object non-listening
       // (eraser tool), Konva has no shape to forward pointerup / pointercancel through, so a lost "up" left strokes stuck at 15%.
       if (!d || (d.kind !== 'pen' && d.kind !== 'eraser') || ev.pointerId !== d.pointerId) return;
-      if (ev.type === 'pointerup' && d.kind === 'pen') penMoveRef.current(ev);   // the last position before the pen lifted is part of the stroke
+      if (ev.type === 'pointerup' && d.kind === 'pen') { try { penMoveRef.current(ev); } catch (err) { console.error('[ink] last point failed', err); } }   // the last position before the pen lifted is part of the stroke
       onUpRef.current({ evt: ev } as any);
     };
     window.addEventListener('pointerup', end, true);
@@ -627,17 +627,18 @@ export function InkCanvas(p: Props) {
       const node = d.node, onTop = node === liveInk.current && tools.opacity >= 1;
       const done = () => { if (drawing.current?.node === node) return; node.visible(false); node.getLayer()?.batchDraw(); };
       if (onTop) requestAnimationFrame(() => requestAnimationFrame(done)); else done();
-      d.cap?.finish(d.points);
+      try { d.cap?.finish(d.points); } catch (err) { console.error('[ink] pressure finish failed', err); }
       const pen: PenKind = d.pen;
-      const straight = pen === 'highlighter' && tools.straightenHighlight !== false ? straightenHighlight(d.points, tools.sizes.highlighter) : null;
+      let straight: number[] | null = null;
+      try { straight = pen === 'highlighter' && tools.straightenHighlight !== false ? straightenHighlight(d.points, tools.sizes.highlighter) : null; } catch (err) { console.error('[ink] straighten failed', err); }
       if (straight) d.full = true;
       const stroke: StrokeObj = {
         id: d.id, type: 'stroke', pen, x: 0, y: 0, points: straight || d.points.slice(),
         color: d.color, size: d.size, opacity: d.opacity, v: 2, pg: d.cap.gain,
         ...(d.rec ? { rec: d.rec } : {}),
       };
-      p.live?.end(stroke, d, d.full);
-      p.onCommit((prev) => [...prev, stroke]);   // append to whatever is on the page NOW, not to this render's copy
+      p.onCommit((prev) => [...prev, stroke]);   // commit FIRST: nothing optional below may ever stop a stroke from being saved
+      try { p.live?.end(stroke, d, d.full); } catch (err) { console.error('[ink] live end failed', err); }   // append to whatever is on the page NOW, not to this render's copy
     } else if (d.kind === 'eraser') {
       const gone = new Set(erased.current);
       if (gone.size) p.onCommit((prev) => prev.filter((o) => !gone.has(o.id)));
@@ -850,7 +851,13 @@ export function InkCanvas(p: Props) {
     <div ref={wrap} className="relative select-none" onContextMenu={(e) => e.preventDefault()} style={{ width: stageW, height: stageH, touchAction, cursor, WebkitUserSelect: 'none', WebkitTouchCallout: 'none' } as React.CSSProperties}>
       <Stage ref={stage as any} width={stageW} height={stageH} x={view.x} y={view.y} scaleX={view.scale} scaleY={view.scale}
         onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
-        onPointerLeave={(e) => { if (drawing.current?.kind !== 'pan') onUp(e); }}
+        onPointerLeave={(e) => {
+          // Pen / eraser own the pointer (captured, finished by the native window listener), and capturing it makes the browser
+          // fire a "leave" on the canvas the instant the stroke starts. Treating that as pen-up cut every stroke down to one dot.
+          const k = drawing.current?.kind;
+          if (k === 'pan' || k === 'pen' || k === 'eraser') return;
+          onUp(e);
+        }}
         // Typing without switching tools: double-click / double-tap empty space with Select or Hand and a text box opens ready to type.
         onDblClick={(e) => startTyping(e)} onDblTap={(e) => startTyping(e)}>
         <Layer listening={false}>
