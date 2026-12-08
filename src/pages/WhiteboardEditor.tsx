@@ -4,6 +4,7 @@ import { nanoid } from 'nanoid';
 import { ArrowLeft, Share2, MessageSquare, Star, Image as ImageIcon, FileDown, Palette, Maximize2, Minimize2, X, Locate } from 'lucide-react';
 import { db, now } from '@/lib/backend';
 import { useApp } from '@/lib/app';
+import { clearInkDraft, draftIsNewer, loadInkDraft, saveInkDraft } from '@/lib/drafts';
 import { useKeyShortcuts, useLocalState, useRow } from '@/lib/hooks';
 import type { CanvasObject, MathObj, Notebook, NotebookPage } from '@/lib/types';
 import { atLeast } from '@/lib/access';
@@ -36,6 +37,7 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
   const pageRef = useRef<NotebookPage | null>(null);
   // ref is updated synchronously so a commit made before React re-renders still builds on the newest page
   const setPage = useCallback((n: NotebookPage | null) => { pageRef.current = n; setPageState(n); }, []);
+  const recovered = useRef(false);
   const [tools, setTools] = useLocalState<ToolState>('nv-board-tools-v2', { ...DEFAULT_TOOLS, tool: 'pen' });
   usePencilActions(tools, setTools);
   const [selected, setSelected] = useState<string[]>([]);
@@ -55,22 +57,41 @@ export default function WhiteboardEditor({ embeddedId, onClose }: { embeddedId?:
   const editable = atLeast(access, 'edit');
   const bg = nb?.background || { color: '#FBFAF7', pattern: 'dots' as const };
 
-  useEffect(() => { if (id) { db.list<NotebookPage>('notebook_pages', { notebook_id: id }, { col: 'position', asc: true }).then((p) => setPage(p[0] || null)); app.touchRecent('notebook', id); } }, [id]);
+  useEffect(() => { if (id) { db.list<NotebookPage>('notebook_pages', { notebook_id: id }, { col: 'position', asc: true }).then(async (ps) => {
+      let p = ps[0] || null;
+      // put back any ink that never reached the server (crash, app kill, dropped connection)
+      if (p) { const d = await loadInkDraft<CanvasObject[]>(`wb:${p.id}`); if (d && draftIsNewer(d.at, p.updated_at)) { p = { ...p, objects: d.data }; recovered.current = true; } else if (d) clearInkDraft(`wb:${p.id}`); }
+      setPage(p);
+    }); app.touchRecent('notebook', id); } }, [id]);
   useEffect(() => {
     const el = box.current; if (!el) return;
     const ro = new ResizeObserver(([e]) => setSize({ w: Math.floor(e.contentRect.width), h: Math.floor(e.contentRect.height) }));
     ro.observe(el); return () => ro.disconnect();
   }, [!!page]);
 
+  /** Park the board on this device the moment it changes, then save it; the local copy goes only when the newest save succeeds. */
+  const persist = useCallback((pg: NotebookPage) => {
+    const stamp = Date.now(), k = `wb:${pg.id}`;
+    saveInkDraft(k, pg.objects, stamp);
+    saver.schedule(pg.id, async (isLatest) => {
+      try {
+        await db.update('notebook_pages', pg.id, { objects: pg.objects, updated_at: new Date(stamp).toISOString() }, true);
+        await db.update('notebooks', pg.notebook_id, { updated_at: now() }, true);
+        if (isLatest()) clearInkDraft(k);
+      } catch (e) { if (isLatest()) await saveInkDraft(k, pg.objects, stamp); throw e; }
+    });
+  }, [saver]);
   const setObjects = useCallback((u: ObjUpdate, record = true) => {
     const cur = pageRef.current;
     if (!cur) return;
     const objs = applyUpdate(u, cur.objects);
     if (objs === cur.objects) return;
     if (record) hist.push(cur.id, cur.objects);
-    setPage({ ...cur, objects: objs });
-    saver.schedule(cur.id, async () => { await db.update('notebook_pages', cur.id, { objects: objs, updated_at: now() }, true); await db.update('notebooks', cur.notebook_id, { updated_at: now() }, true); });
-  }, [setPage]);
+    const next = { ...cur, objects: objs };
+    setPage(next);
+    persist(next);
+  }, [setPage, persist]);
+  useEffect(() => { if (page && recovered.current) { recovered.current = false; persist(page); app.toast('Restored ink that hadn’t finished saving'); } }, [page?.id]);
   const undo = () => { const cur = pageRef.current; if (cur) { const v = hist.undo(cur.id, cur.objects); if (v) setObjects(v, false); } };
   const redo = () => { const cur = pageRef.current; if (cur) { const v = hist.redo(cur.id, cur.objects); if (v) setObjects(v, false); } };
   const addChild = (sibling: boolean) => { const cur = pageRef.current; if (!cur || selected.length !== 1) return false; const r = addMindNode(cur.objects, selected[0], sibling); if (!r) return false; setObjects(r.objects); setSelected([r.id]); return true; };

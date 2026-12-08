@@ -303,7 +303,7 @@ function StorageMeter({ mini }: { mini: boolean }) {
     <Link to="/app/me" title={title} className="mb-2 block rounded-xl px-2 py-1.5 hover:bg-muted" aria-label={`Storage ${label} used. ${title}`}>
       <div className="flex items-baseline justify-between text-[11px]"><span className="font-medium text-foreground/70">Storage</span><span className="text-muted-foreground">{label} used</span></div>
       <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}><div className={cn('h-full rounded-full transition-[width]', tone)} style={{ width: `${pct}%` }} /></div>
-      <div className="mt-1 flex justify-between text-[10px] text-muted-foreground"><span>{formatBytes(used)} of {formatBytes(STORAGE_LIMIT_BYTES)}</span><span title="App version">v{__BUILD__}</span></div>
+      <div className="mt-1 flex justify-between text-[10px] text-muted-foreground"><span>{formatBytes(used)} of {formatBytes(STORAGE_LIMIT_BYTES)}</span><span title="App version · build">v{__APP_VERSION__} · {__BUILD__}</span></div>
     </Link>
   );
 }

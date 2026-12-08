@@ -13,6 +13,7 @@ import { atLeast } from '@/lib/access';
 import { openPdf, renderPdfPage, exportAnnotatedPdf, pageText, searchPdf, PDFDoc, TextItemBox } from '@/lib/pdf';
 import { InkCanvas, DEFAULT_TOOLS, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
+import { clearInkDraft, draftIsNewer, loadInkDraft, saveInkDraft } from '@/lib/drafts';
 import { applyUpdate, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 import { pageDims } from '@/canvas/paper';
 import { Button } from '@/components/ui/button';
@@ -112,7 +113,12 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
         if (!a) a = await db.insert<Annotation>('annotations', { document_id: doc.id, owner_id: app.user.id, pages: base, updated_at: now() });
         if (!a.pages?.length) a.pages = base;
         a.pages = a.pages.map((p) => ({ ...p, rotation: p.rotation ?? 0 }));
+        // put back any marks that never reached the server (crash, app kill, dropped connection)
+        const dr = await loadInkDraft<Annotation['pages']>(`ann:${a.id}`);
+        const restore = !!dr && draftIsNewer(dr.at, a.updated_at);
+        if (restore) a = { ...a, pages: dr!.data }; else if (dr) clearInkDraft(`ann:${a.id}`);
         setAnn(a);
+        if (restore) { persist(a); app.toast('Restored marks that hadn’t finished saving'); }
         app.touchRecent('document', doc.id);
       } catch (e: any) { setErr(e?.message || 'Could not open this PDF'); }
     })();
@@ -162,7 +168,15 @@ export default function PdfAnnotator({ embeddedId, onClose }: { embeddedId?: str
   // … and on page change, unless she has zoomed in herself
   useEffect(() => { if (view === 'page' && !userZoom.current) setZoomRaw(fitZoom()); }, [active, dim.w, dim.h]);
 
-  const persist = useCallback((a: Annotation) => saver.schedule('ann', () => db.update('annotations', a.id, { pages: a.pages, updated_at: now() }, true)), [saver]);
+  // one saver key per annotation row (= per document and user): saves for it never overlap, and a local copy is parked on every change
+  const persist = useCallback((a: Annotation) => {
+    const stamp = Date.now(), k = `ann:${a.id}`;
+    saveInkDraft(k, a.pages, stamp);
+    saver.schedule(k, async (isLatest) => {
+      try { await db.update('annotations', a.id, { pages: a.pages, updated_at: new Date(stamp).toISOString() }, true); if (isLatest()) clearInkDraft(k); }
+      catch (e) { if (isLatest()) await saveInkDraft(k, a.pages, stamp); throw e; }
+    });
+  }, [saver]);
   const setPages = (pages: AnnotationPage[]) => { const cur = annRef.current; if (!cur) return; const a = { ...cur, pages }; setAnn(a); persist(a); };
   // always builds on the newest annotation (annRef), never on the render's copy, so quick successive strokes can't drop each other
   const setObjects = (u: ObjUpdate, record = true) => {

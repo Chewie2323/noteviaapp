@@ -12,6 +12,20 @@ import { db } from '@/lib/backend';
 export type ObjUpdate = CanvasObject[] | ((prev: CanvasObject[]) => CanvasObject[]);
 export const applyUpdate = (u: ObjUpdate, prev: CanvasObject[]): CanvasObject[] => (typeof u === 'function' ? u(prev) : u);
 
+/**
+ * Apply `u` to the objects of pages[index]. Returns the new pages list and the objects as they were (for undo), or null when
+ * there is no such page or nothing changed. Pure: the editors call it with the NEWEST pages, which is what keeps two quick
+ * strokes from overwriting each other.
+ */
+export function applyToPage<P extends { objects: CanvasObject[] }>(pages: P[], index: number, u: ObjUpdate): { pages: P[]; page: P; before: CanvasObject[] } | null {
+  const pg = pages[index];
+  if (!pg) return null;
+  const objs = applyUpdate(u, pg.objects);
+  if (objs === pg.objects) return null;
+  const page = { ...pg, objects: objs };
+  return { pages: pages.map((p, j) => (j === index ? page : p)), page, before: pg.objects };
+}
+
 /** Per-page undo / redo. */
 export function useHistory() {
   const stacks = useRef(new Map<string, { past: CanvasObject[][]; future: CanvasObject[][] }>());
@@ -96,7 +110,7 @@ export interface Saver {
  *     request finishing last can no longer put old ink back on the server.
  * The returned object is stable for the component's lifetime.
  */
-function createSaver(): Saver {
+export function createSaver(): Saver {
   let state: SaveState = 'idle';
   const subs = new Set<() => void>();
   const set = (s: SaveState) => { if (s !== state) { state = s; subs.forEach((f) => f()); } };

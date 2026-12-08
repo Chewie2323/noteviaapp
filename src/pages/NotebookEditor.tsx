@@ -15,7 +15,7 @@ import { InkCanvas, DEFAULT_TOOLS, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
 import { pageDims, TEMPLATE_GROUPS, templateLabel } from '@/canvas/paper';
 import { renderPage } from '@/canvas/render';
-import { addMindNode, applyUpdate, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
+import { addMindNode, applyToPage, selectionOps, storeImage, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 import { measureMath } from '@/canvas/math';
 import { customTemplateImage } from '@/canvas/templates';
 import { addPage, duplicateNotebook, reposition } from '@/lib/actions';
@@ -158,14 +158,11 @@ export default function NotebookEditor({ embeddedId, onClose }: { embeddedId?: s
     const cur = pagesRef.current;
     if (!cur) return;
     const i = pageId ? cur.findIndex((p) => p.id === pageId) : active;
-    const pg = cur[i];
-    if (!pg) return;
-    const objs = applyUpdate(u, pg.objects);
-    if (objs === pg.objects) return;
-    if (record) hist.push(pg.id, pg.objects);   // history reads the same current objects the change is built from
-    const next = { ...pg, objects: objs };
-    setPages(cur.map((p, j) => (j === i ? next : p)));
-    persist(next);
+    const r = applyToPage(cur, i, u);
+    if (!r) return;
+    if (record) hist.push(r.page.id, r.before);   // history reads the same current objects the change is built from
+    setPages(r.pages);
+    persist(r.page);
   }, [active, persist, setPages]);
   useEffect(() => {
     if (!pages || !recovered.current.length) return;

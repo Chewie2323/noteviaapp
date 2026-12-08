@@ -302,6 +302,8 @@ export function InkCanvas(p: Props) {
       drawing.current = { kind: 'pen', pen, node: l, points: [pt.x, pt.y, pressure(ev)], pressure, pointerId: ev.pointerId, rec: p.recClock?.() || undefined };
       l.setAttr('nvStroke', { id: 'live', type: 'stroke', pen, x: 0, y: 0, points: drawing.current.points, color: tools.colors[pen], size: tools.sizes[pen], opacity: pen === 'highlighter' ? PEN_DEFAULTS.highlighter.opacity : tools.opacity * PEN_DEFAULTS[pen].opacity });
       l.visible(true); l.getLayer()?.batchDraw();
+      // keep receiving this pen's events even if it slides off the canvas edge mid-stroke
+      if (ev.pointerType === 'pen') { try { wrap.current?.setPointerCapture(ev.pointerId); } catch { /* pointer already gone */ } }
     } else if (t === 'eraser') {
       drawing.current = { kind: 'eraser' }; erased.current = new Set(); lastErase.current = null; eraseAt(pt.x, pt.y);
     } else if (t === 'lasso' || (t === 'select' && !onObject)) {
@@ -442,13 +444,15 @@ export function InkCanvas(p: Props) {
     };
     window.addEventListener('pointerup', end, true);
     window.addEventListener('pointercancel', end, true);
-    // last resort: no pen event at all for a while means the stroke is over — save it instead of losing it
+    // Last resort: the pen has vanished entirely (no down, move, hover, enter or up of any kind for 6 s), so the stroke is
+    // over and we save it instead of losing it. Anything that shows the pen is still around — touching OR hovering — keeps
+    // it alive, so a writer who pauses mid-character (talking, thinking) never gets one character split into two strokes.
     const watchdog = window.setInterval(() => {
       const d = drawing.current;
-      if (d?.kind === 'pen' && performance.now() - lastPenEvent > 1500) finalizePenRef.current();
-    }, 400);
+      if (d?.kind === 'pen' && performance.now() - lastPenEvent > 6000) finalizePenRef.current();
+    }, 1000);
     const bump = (ev: PointerEvent) => { if (ev.pointerType === 'pen') lastPenEvent = performance.now(); };
-    window.addEventListener('pointerdown', bump, true);
+    for (const t of ['pointerdown', 'pointermove', 'pointerover', 'pointerenter'] as const) window.addEventListener(t, bump, true);
     const hidden = () => { if (document.visibilityState === 'hidden') finalizePenRef.current(); };
     document.addEventListener('visibilitychange', hidden);
     window.addEventListener('blur', hidden);
@@ -456,7 +460,7 @@ export function InkCanvas(p: Props) {
       el.removeEventListener('pointermove', h, true);
       window.removeEventListener('pointerup', end, true);
       window.removeEventListener('pointercancel', end, true);
-      window.removeEventListener('pointerdown', bump, true);
+      for (const t of ['pointerdown', 'pointermove', 'pointerover', 'pointerenter'] as const) window.removeEventListener(t, bump, true);
       document.removeEventListener('visibilitychange', hidden);
       window.removeEventListener('blur', hidden);
       window.clearInterval(watchdog);
@@ -571,6 +575,7 @@ export function InkCanvas(p: Props) {
     const d = drawing.current;
     drawing.current = null;
     if (!d) return;
+    if (d.kind === 'pen') { try { wrap.current?.releasePointerCapture(d.pointerId); } catch { /* already released */ } }
     if (d.kind === 'pan') {   // let a flick keep scrolling, then ease out
       const sc = !board ? (wrap.current?.closest('[data-scroll]') as HTMLElement | null) : null;
       let vx = d.vx, vy = d.vy, last = performance.now();

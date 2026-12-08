@@ -5,6 +5,7 @@ import { useLocalState } from '@/lib/hooks';
 import type { Annotation, AnnotationPage, CanvasObject } from '@/lib/types';
 import { DEFAULT_TOOLS, InkCanvas, ToolState } from '@/canvas/InkCanvas';
 import { Toolbar } from '@/canvas/Toolbar';
+import { clearInkDraft, draftIsNewer, loadInkDraft, saveInkDraft } from '@/lib/drafts';
 import { applyUpdate, selectionOps, useHistory, useSaver, type ObjUpdate } from '@/canvas/useInk';
 
 const KEY = 'ink';
@@ -21,15 +22,28 @@ export function useDocInk(docId: string | undefined) {
   const saver = useSaver();
   const [tools, setTools] = useLocalState<ToolState>('nv-doc-tools', { ...DEFAULT_TOOLS, tool: 'pen', pen: 'ballpoint' });
 
+  /** Park the ink on this device the moment it changes, then save it. One saver key per annotation row, so saves never overlap. */
+  const persistAnn = useCallback((a: Annotation) => {
+    const stamp = Date.now(), k = `ink:${a.id}`;
+    saveInkDraft(k, a.pages, stamp);
+    saver.schedule(k, async (isLatest) => {
+      try { await db.update('annotations', a.id, { pages: a.pages, updated_at: new Date(stamp).toISOString() }, true); if (isLatest()) clearInkDraft(k); }
+      catch (e) { if (isLatest()) await saveInkDraft(k, a.pages, stamp); throw e; }
+    });
+  }, [saver]);
+
   useEffect(() => {
     if (!docId) return;
-    let alive = true;
+    let alive = true, recovered = false;
     setAnn(null);
     (async () => {
       let a = (await db.list<Annotation>('annotations', { document_id: docId, owner_id: app.user.id }))[0];
       if (!a) a = await db.insert<Annotation>('annotations', { document_id: docId, owner_id: app.user.id, pages: [blankPage()], updated_at: now() });
       if (!a.pages?.length) a = { ...a, pages: [blankPage()] };
-      if (alive) setAnn(a);
+      // put back any ink that never reached the server (crash, app kill, dropped connection)
+      const d = await loadInkDraft<Annotation['pages']>(`ink:${a.id}`);
+      if (d && draftIsNewer(d.at, a.updated_at)) { a = { ...a, pages: d.data }; recovered = true; } else if (d) clearInkDraft(`ink:${a.id}`);
+      if (alive) { setAnn(a); if (recovered) persistAnn(a); }
     })().catch((e) => console.error('ink layer', e));
     return () => { alive = false; };
   }, [docId, app.user.id]);
@@ -44,8 +58,8 @@ export function useDocInk(docId: string | undefined) {
     if (record) hist.push(KEY, before);
     const next = { ...cur, pages: [{ ...cur.pages[0], objects: objs }, ...cur.pages.slice(1)] };
     setAnn(next);
-    saver.schedule('ink', () => db.update('annotations', next.id, { pages: next.pages, updated_at: now() }, true));
-  }, [hist, saver, setAnn]);
+    persistAnn(next);
+  }, [hist, persistAnn, setAnn]);
   const undo = () => { const cur = annRef.current?.pages[0].objects ?? []; const v = hist.undo(KEY, cur); if (v) setObjects(v, false); };
   const redo = () => { const cur = annRef.current?.pages[0].objects ?? []; const v = hist.redo(KEY, cur); if (v) setObjects(v, false); };
   return {
