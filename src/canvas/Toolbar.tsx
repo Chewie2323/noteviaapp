@@ -100,7 +100,7 @@ export function Toolbar(p: ToolbarProps) {
               <TB title={`${PEN_DEFAULTS[id].label}${id === 'ballpoint' ? ' (P)' : ''}${active ? ' – tap for colour & size' : ''}`} active={active} onClick={() => tap(`pen-${id}`, active, () => set({ tool: 'pen', pen: id }))}>
                 <span className="relative"><Ic /><span className="absolute -bottom-1 left-1/2 h-1 w-3 -translate-x-1/2 rounded-full" style={{ background: tools.colors[id] }} /></span>
               </TB>}>
-              <ColorPanel palette={palFor(id === 'highlighter' ? 'highlighter' : 'pen')} current={tools.colors[id]} onPick={applyColor}>
+              <ColorPanel palette={palFor(id === 'highlighter' ? 'highlighter' : 'pen')} current={tools.colors[id]} onPick={applyColor} onDone={() => setPanel(null)}>
                 <Range label="Thickness" min={id === 'highlighter' ? 8 : 1} max={id === 'highlighter' ? 44 : 24} step={0.5} value={tools.sizes[id]} onChange={(v) => set({ sizes: { ...tools.sizes, [id]: v } })} />
                 {id === 'highlighter' && <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 text-xs"><span>Auto-straighten<span className="block text-[11px] text-muted-foreground">Snaps a wobbly swipe to a straight line</span></span><input type="checkbox" className="size-4 accent-[#7C6FD1]" checked={tools.straightenHighlight !== false} onChange={(e) => set({ straightenHighlight: e.target.checked })} /></label>}
                 {id !== 'highlighter' && <Range label="Opacity" min={10} max={100} value={Math.round(tools.opacity * 100)} onChange={(v) => set({ opacity: v / 100 })} suffix="%" />}
@@ -114,7 +114,7 @@ export function Toolbar(p: ToolbarProps) {
           <TB title="Text (T)" active={t === 'text'} onClick={() => tap('text', t === 'text', () => pick('text'))}>
             <span className="relative"><Type /><span className="absolute -bottom-1 left-1/2 h-1 w-3 -translate-x-1/2 rounded-full" style={{ background: tools.textColor }} /></span>
           </TB>}>
-          <ColorPanel palette={INK} current={tools.textColor} onPick={applyColor}>
+          <ColorPanel palette={INK} current={tools.textColor} onPick={applyColor} onDone={() => setPanel(null)}>
             <Range label="Text size" min={10} max={72} value={tools.fontSize} onChange={(v) => set({ fontSize: v })} />
           </ColorPanel>
         </ToolPop>
@@ -143,10 +143,10 @@ export function Toolbar(p: ToolbarProps) {
         </Popover>
         <TB title="Connector: link two objects" active={t === 'connector'} onClick={() => pick('connector')}><Spline /></TB>
         <ToolPop open={panel === 'sticky'} onClose={() => setPanel(null)} trigger={<TB title="Sticky note" active={t === 'sticky'} onClick={() => tap('sticky', t === 'sticky', () => pick('sticky'))}><StickyNote /></TB>}>
-          <ColorPanel palette={STICKY} current={tools.stickyColor} onPick={applyColor} noCustom />
+          <ColorPanel palette={STICKY} current={tools.stickyColor} onPick={applyColor} onDone={() => setPanel(null)} noCustom />
         </ToolPop>
         <ToolPop open={panel === 'node'} onClose={() => setPanel(null)} trigger={<TB title="Mind-map node" active={t === 'node'} onClick={() => tap('node', t === 'node', () => pick('node'))}><Network /></TB>}>
-          <ColorPanel palette={NODE} current={tools.nodeColor} onPick={applyColor} noCustom />
+          <ColorPanel palette={NODE} current={tools.nodeColor} onPick={applyColor} onDone={() => setPanel(null)} noCustom />
         </ToolPop>
         <TB title="Table" active={t === 'table'} onClick={() => pick('table')}><Table2 /></TB>
         <TB title="Equation (LaTeX)" active={t === 'math'} onClick={() => pick('math')}><Sigma /></TB>
@@ -248,12 +248,12 @@ function ToolPop({ open, onClose, trigger, children, align = 'start' }: { open: 
   );
 }
 
-function ColorPanel({ palette, current, onPick, children, noCustom, bare }: { palette: string[]; current: string; onPick: (c: string) => void; children?: React.ReactNode; noCustom?: boolean; bare?: boolean }) {
+function ColorPanel({ palette, current, onPick, onDone, children, noCustom, bare }: { palette: string[]; current: string; onPick: (c: string) => void; onDone?: () => void; children?: React.ReactNode; noCustom?: boolean; bare?: boolean }) {
   return (
     <div className={cn('flex flex-col gap-3', bare && 'px-0')}>
       <div className="flex flex-wrap items-center gap-2">
         {palette.map((c) => (
-          <button key={c} type="button" aria-label={`Colour ${c}`} onClick={() => onPick(c)}
+          <button key={c} type="button" aria-label={`Colour ${c}`} onClick={() => { onPick(c); onDone?.(); }}
             className={cn('h-7 w-7 rounded-full border border-black/5 transition ring-offset-2 ring-offset-popover', current.toLowerCase() === c.toLowerCase() && 'scale-110 ring-2 ring-primary')} style={{ background: c }} />
         ))}
         {!noCustom && (
