@@ -43,6 +43,7 @@ export default function Me() {
       </div>
 
       <button onClick={async () => { await auth.signOut(); nav('/'); }} className="mt-6 w-full rounded-2xl bg-card py-4 text-sm font-semibold text-red-600 ring-1 ring-border">Sign out</button>
+      <p className="mt-4 text-center text-xs text-muted-foreground" title="App version · build">Notevia v{__APP_VERSION__} · build {__BUILD__}</p>
     </div>
   );
 }
