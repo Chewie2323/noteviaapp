@@ -93,7 +93,8 @@ export interface PlatformSettings { id: string; allow_registration: boolean; def
 export interface BaseObj { id: string; x: number; y: number; rotation?: number; scaleX?: number; scaleY?: number; opacity?: number }
 export type PenKind = 'ballpoint' | 'fountain' | 'pencil' | 'highlighter';
 /** points: flat [x, y, pressure, x, y, pressure, ...] */
-export interface StrokeObj extends BaseObj { type: 'stroke'; pen: PenKind; points: number[]; color: string; size: number; rec?: { clip: string; ms: number } }
+/** v: 2 = real-pressure stroke format (points hold the pen's raw pressure 0..1, -1 = none; `pg` = pressure gain used for width). Missing = legacy. */
+export interface StrokeObj extends BaseObj { type: 'stroke'; pen: PenKind; points: number[]; color: string; size: number; rec?: { clip: string; ms: number }; v?: 2; pg?: number }
 export interface TextObj extends BaseObj { type: 'text'; text: string; fontSize: number; color: string; width: number; bold?: boolean; italic?: boolean; underline?: boolean; highlight?: string | null; align?: 'left' | 'center' | 'right' }
 export type ShapeKind = 'rect' | 'ellipse' | 'diamond' | 'triangle' | 'rounded' | 'parallelogram' | 'line' | 'arrow';
 export interface ShapeObj extends BaseObj { type: 'shape'; shape: ShapeKind; w: number; h: number; stroke: string; fill: string | null; size: number; dash?: boolean; label?: string }

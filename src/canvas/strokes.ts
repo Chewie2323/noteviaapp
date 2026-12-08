@@ -1,5 +1,6 @@
 import { getStroke } from 'perfect-freehand';
 import type { PenKind, StrokeObj } from '@/lib/types';
+import { geometryFromPoints, outlinePath, PEN_PRESSURE_GAIN, type StrokeGeometry } from './inkGeometry';
 
 export const PEN_DEFAULTS: Record<PenKind, { size: number; color: string; opacity: number; label: string }> = {
   ballpoint: { size: 2, color: '#2F2B45', opacity: 1, label: 'Ballpoint pen' },
@@ -43,57 +44,41 @@ export function setPressureLevel(l: PressureLevel) { try { localStorage.setItem(
 
 const clamp01 = (n: number, lo = 0.05) => Math.min(1, Math.max(lo, n));
 
-// "Typical writing pressure" for this person/stylus. Pressure above it thickens the line, below it thins it, and at
-// exactly this pressure you get the nominal thickness. It adapts slowly to how hard the user actually writes, so the
-// thickness slider stays honest for light and heavy writers alike.
-const BASE_KEY = 'nv-pressure-base';
-const BASE_DEFAULT = 0.3, BASE_MIN = 0.12, BASE_MAX = 0.55;
-export function getPressureBase(): number {
-  try { const v = parseFloat(localStorage.getItem(BASE_KEY) || ''); if (v >= BASE_MIN && v <= BASE_MAX) return v; } catch { /* storage blocked */ }
-  return BASE_DEFAULT;
-}
-export function resetPressureBase() { try { localStorage.removeItem(BASE_KEY); } catch { /* storage blocked */ } }
-function learnPressureBase(mean: number) {
-  const b = getPressureBase();
-  const n = Math.min(BASE_MAX, Math.max(BASE_MIN, b + (mean - b) * 0.15));
-  try { localStorage.setItem(BASE_KEY, n.toFixed(3)); } catch { /* storage blocked */ }
-}
+/** Quantise like the wire format does, so what the writer stores is exactly what viewers receive. */
+export const qxy = (v: number) => Math.round(v * 100) / 100;
+export const qp = (v: number) => Math.round(v * 1000) / 1000;
 
 /**
- * Maps smoothed raw pressure to the stored value. Stored pressure 0.5 = nominal width; width ratio = 0.5 + stored,
- * so the line is never thinner than 55% or thicker than 150% of the nominal size (no hairlines, no blobs).
+ * Reads the pen's REAL pressure for one stroke (stroke format v2). Nothing is learned, ramped, simulated or compressed here: the
+ * value the Pencil reports is the value that is stored. Width is derived from it at render time (see inkGeometry.widthRatio).
+ *  - non-stylus input (mouse, finger) or "Pressure: Off" → -1 = constant width
+ *  - a stylus that has not reported pressure yet (some browsers send 0 on the very first sample) → `read` returns 0 and the sample
+ *    is patched with the first real value that follows, instead of inventing one
+ * `gain` is stored with the stroke so every viewer renders the same widths regardless of their own settings.
  */
-function pressureToStored(p: number, base: number, k: number): number {
-  const r = p < base ? 1 - 0.35 * k * (1 - p / base) : 1 + 0.5 * k * ((p - base) / (1 - base));
-  return clamp01(Math.min(1.5, Math.max(0.55, r)) - 0.5);
-}
-
-/**
- * Per-stroke pressure filter, used while drawing. Raw stylus pressure is noisy, reads 0 when "not reported", and
- * ramps up from ~0 as the tip lands, so each sample is low-pass filtered and the first few samples are held at the
- * typical pressure (otherwise every stroke starts as a hairline).
- * Returns -1 for non-stylus input or when pressure is switched off, which keeps the simulated-taper look.
- * Call `.learn()` when the stroke ends to let the typical pressure adapt.
- */
-export function createPressureFilter() {
+export function createPressureCapture(pen: PenKind) {
   const k = PRESSURE_LEVELS[getPressureLevel()].factor;
-  const base = getPressureBase();
-  let s: number | null = null, n = 0, sum = 0, lo = Infinity, hi = -Infinity;
-  const f = (e: { pointerType: string; pressure: number }): number => {
-    if (e.pointerType !== 'pen' || k === 0) return -1;
-    let raw = e.pressure > 0 ? Math.min(1, e.pressure) : base;
-    if (n < 3) raw = Math.max(raw, base);
-    n++; sum += raw; lo = Math.min(lo, e.pressure); hi = Math.max(hi, e.pressure);
-    s = s === null ? raw : s + (raw - s) * 0.35;
-    return pressureToStored(s, base, k);
+  const gain = Math.round(PEN_PRESSURE_GAIN[pen] * k * 1000) / 1000;
+  let lastValid = 0;
+  let lead: number[] | null = null;   // indices (into the flat points array) waiting for their first real pressure
+  return {
+    gain,
+    /** pressure for this sample: 0.005..1, 0 = not known yet, -1 = this input has no pressure */
+    read(e: { pointerType: string; pressure: number }, isUp = false): number {
+      if (e.pointerType !== 'pen' || gain === 0) return -1;
+      if (isUp || !(e.pressure > 0)) return lastValid > 0 ? lastValid : 0;
+      lastValid = qp(Math.min(1, Math.max(0.005, e.pressure)));
+      return lastValid;
+    },
+    /** call after pushing a sample at flat index `at` with value `p`; returns true if earlier samples were patched */
+    settle(points: number[], at: number, p: number): boolean {
+      if (p === 0) { (lead ||= []).push(at); return false; }
+      if (p > 0 && lead) { for (const i of lead) points[i] = p; lead = null; return true; }
+      return false;
+    },
+    /** a stroke that never produced a real pressure reading at all */
+    finish(points: number[]) { if (lead) { for (const i of lead) points[i] = -1; lead = null; } },
   };
-  f.learn = () => {
-    // A real Pencil stroke always varies in pressure. If a whole pen stroke reported one constant value (usually 0 or 0.5), the
-    // pressure data is not reaching us (coalesced events, a webview quirk) — leave a trace so it can be diagnosed on-device.
-    if (n >= 8 && hi - lo < 0.001) console.debug(`[nv] pen stroke with no varying pressure (${n} samples, raw=${hi})`);
-    if (n >= 8) learnPressureBase(sum / n);
-  };
-  return f;
 }
 
 /** Symmetric weighted moving average — removes the remaining jitter from stored strokes (including older ones). */
@@ -132,15 +117,20 @@ export function strokeOutline(points: number[], pen: PenKind, size: number): num
 
 const cache = new Map<string, Path2D>();
 export function strokePath(o: StrokeObj): Path2D {
-  const key = `${o.id}:${o.points.length}:${o.size}:${o.pen}:${o.points[o.points.length - 2]}`;
+  const key = `${o.id}:${o.v || 1}:${o.pg ?? ''}:${o.points.length}:${o.size}:${o.pen}:${o.points[o.points.length - 2]}`;
   const hit = cache.get(key);
   if (hit) return hit;
-  const outline = strokeOutline(o.points, o.pen, o.size);
-  const p = new Path2D(svgPath(outline));
+  const p = o.v === 2 ? v2Path(o) : new Path2D(svgPath(strokeOutline(o.points, o.pen, o.size)));
   if (cache.size > 4000) cache.clear();
   cache.set(key, p);
   return p;
 }
+
+/** v2 strokes: real pressure, exact samples, spline-interpolated (see inkGeometry.ts). */
+export function v2Path(o: Pick<StrokeObj, 'points' | 'size' | 'pen' | 'pg'>): Path2D {
+  return outlinePath(geometryFromPoints(o.points, { size: o.size, gain: o.pg ?? PEN_PRESSURE_GAIN[o.pen], round: o.pen !== 'highlighter' }).outline());
+}
+export function geometryPath(g: StrokeGeometry, extra?: number[]): Path2D { return outlinePath(g.outline(extra)); }
 
 export function svgPath(stroke: number[][]): string {
   if (!stroke.length) return '';

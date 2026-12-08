@@ -104,6 +104,23 @@ Before going live, fill in the Privacy and Terms templates (`src/pages/Legal.tsx
 | Scheduled recycle-bin purge | Run `select purge_recycle_bin();` daily with pg_cron. |
 | Equations in exports on Safari | Safari may block equation images when exporting; Chrome, Edge and Firefox are fine. |
 
+
+## 7. Live ink (temporary, real-time handwriting)
+
+**Live ink** (sidebar → *Live ink*, `/app/live`) streams what you write with the Apple Pencil to anyone watching, as you write it.
+
+- The writer starts a session and shares the code or link (`/live/CODE`). Viewers need no account.
+- Strokes travel as data (coordinates, **real pressure**, timestamps, tilt, colour, thickness), never as images, over Supabase Realtime *Broadcast*. In demo mode, other tabs of the same browser can watch.
+- **Nothing is saved.** Live ink is never written to the database, storage, IndexedDB or localStorage. It lives in memory and is discarded when the writer clears the sheet or ends the session. Notebooks are unchanged and still save as before.
+- Setup for other devices: in Supabase → Project Settings → Realtime, leave **Allow public access** on (Broadcast on public channels). Optionally set `VITE_PUBLIC_URL` so share links created inside the iOS app are valid.
+- Delivery: ordered messages with sequence numbers, repeats ignored, automatic snapshot catch-up after any gap or reconnect, a heartbeat so viewers notice missed trailing messages, and slower batching on weak connections.
+
+### Pen pressure and stroke quality (stroke format v2)
+New strokes store the pen's raw pressure (0–1) and are drawn with a fixed pressure→width curve, centripetal Catmull-Rom interpolation through every real sample, and a per-pixel limit on width change. Notebooks written earlier keep their original look. See `src/canvas/inkGeometry.ts`.
+
+### Tests
+`npm test` runs the geometry and sync tests (loss, duplication, reordering, offline/online, many viewers).
+
 ## Scripts
 
 | Command | What it does |

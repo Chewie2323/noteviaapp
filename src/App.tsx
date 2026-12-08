@@ -30,6 +30,9 @@ const PdfAnnotator = lazy(() => import('@/pages/PdfAnnotator'));
 const PageEditor = lazy(() => import('@/pages/PageEditor'));
 const DocInk = lazy(() => import('@/pages/DocInk'));
 const Split = lazy(() => import('@/pages/Split'));
+const Live = lazy(() => import('@/pages/Live'));
+const LiveView = lazy(() => import('@/pages/LiveView'));
+const LiveJoin = lazy(() => import('@/pages/LiveView').then((m) => ({ default: m.LiveJoin })));
 const Router = import.meta.env.VITE_HASH_ROUTER === 'true' ? HashRouter : BrowserRouter;
 
 export function Loading({ label }: { label?: string }) {
@@ -73,6 +76,8 @@ function Inner() {
       <Route path="/reset-password" element={<ResetPassword />} />
       <Route path="/invite/:token" element={user ? <AppProvider user={user}><AcceptInvite signedIn /></AppProvider> : <AcceptInvite />} />
       <Route path="/join/:code" element={user ? <AppProvider user={user}><JoinByCode signedIn /></AppProvider> : <JoinByCode />} />
+      <Route path="/live" element={<Suspense fallback={<Loading />}><LiveJoin /></Suspense>} />
+      <Route path="/live/:code" element={<Suspense fallback={<Loading />}><LiveView /></Suspense>} />
       <Route path="/privacy" element={<Privacy />} />
       <Route path="/terms" element={<Terms />} />
       <Route path="/contact" element={<Contact />} />
@@ -84,6 +89,7 @@ function Inner() {
         <Route path="workspace" element={<Workspace />} />
         <Route path="notebooks" element={<Notebooks />} />
         <Route path="notebooks/:id" element={<NotebookEditor />} />
+        <Route path="live" element={<Live />} />
         <Route path="whiteboards" element={<Notebooks />} />
         <Route path="whiteboards/:id" element={<WhiteboardEditor />} />
         <Route path="documents" element={<Documents />} />

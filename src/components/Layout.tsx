@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Home, LayoutGrid, NotebookPen, FileText, GraduationCap, Link2, ClipboardCheck, Users, CalendarDays, Star, Download, Trash2, Settings,
-  Search, Bell, PenTool, Layers, HelpCircle, Moon, Sun, ChevronsLeft, ChevronsRight, Menu, LogOut, UserRound, ShieldCheck, X, Plus, PenLine, Keyboard, BookOpen, Mail,
+  Search, Bell, PenTool, Layers, HelpCircle, Moon, Sun, ChevronsLeft, ChevronsRight, Menu, LogOut, UserRound, ShieldCheck, X, Plus, PenLine, Keyboard, BookOpen, Mail, Radio,
 } from 'lucide-react';
 import { useApp } from '@/lib/app';
 import { auth, db, MODE, STORAGE_LIMIT_BYTES } from '@/lib/backend';
@@ -24,6 +24,7 @@ export const NAV = [
   { to: '/app/workspace', label: 'My Workspace', icon: LayoutGrid },
   { to: '/app/notebooks', label: 'My Notebooks', icon: NotebookPen },
   { to: '/app/whiteboards', label: 'Whiteboards', icon: PenTool },
+  { to: '/app/live', label: 'Live ink', icon: Radio },
   { to: '/app/documents', label: 'Documents', icon: FileText },
   { to: '/app/classes', label: 'My Classes', icon: GraduationCap },
   { to: '/app/resources', label: 'Learning Resources', icon: Link2 },
